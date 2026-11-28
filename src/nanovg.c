@@ -35,6 +35,7 @@
 #define NVG_KAPPA90 0.5522847493f	// Length proportional to radius of a cubic bezier handle for 90deg arcs.
 
 #define NVG_COUNTOF(arr) (sizeof(arr) / sizeof(0[arr]))
+#define NVG_PIVOT (NVG_MITER + 1)  // internal line join type for inner corner of stroke (see nvg__expandStroke)
 
 
 enum NVGcommands {
@@ -1499,7 +1500,7 @@ static int nvg__expandStroke(NVGcontext* ctx, float strokeWidth, int lineCap, in
     if (lineJoin == NVG_ROUND || lineCap == NVG_ROUND)
       csegs += (path->count*(ncap+2) + 1) * 2; // plus one for loop
     else
-      csegs += (path->count*2 + 1) * 2; // plus one for loop
+      csegs += (path->count*3 + 3) * 2; // up to 3 segments per join on inner side (pivot), 3 for square cap
   }
 
   verts = nvg__allocTempVerts(ctx, 6*csegs);
@@ -1589,8 +1590,11 @@ static int nvg__expandStroke(NVGcontext* ctx, float strokeWidth, int lineCap, in
       int left = d01x*d12y - d01y*d12x > 0;  // left turn or right turn?
       int join = (lineJoin == NVG_MITER && mlensq <= mlimsq && miter_denom > 1e-6f) ? NVG_MITER : NVG_BEVEL;
       int outerjoin = lineJoin == NVG_ROUND ? NVG_ROUND : join;
-      // force bevel join on inner corner if miter longer than segment
-      int innerjoin = (len01sq < mlensq || len12sq < mlensq) ? NVG_BEVEL : join;
+      // inner bevel (l01 -> l12) would add a triangle of opposite winding, leaving holes w/ short segments, so
+      //  inner join goes through pivot (l01 -> p1 -> l12) as in Skia; inner miter only if its setback
+      //  (w*tan(theta/2), squared = mlensq - w^2) is <= half of each adjacent segment, so miters can't cross
+      float setbacksq4 = 4*(mlensq - w*w);
+      int innerjoin = (join == NVG_MITER && setbacksq4 <= len01sq && setbacksq4 <= len12sq) ? NVG_MITER : NVG_PIVOT;
       int ljoin = left ? innerjoin : outerjoin;
       int rjoin = left ? outerjoin : innerjoin;
       NVG_NOTUSED(_len);
@@ -1613,6 +1617,10 @@ static int nvg__expandStroke(NVGcontext* ctx, float strokeWidth, int lineCap, in
         dst = nvg__arcJoin(dst, l01x, l01y, l12x, l12y, p1->x, p1->y, w, ncap, 1);
       else if(ljoin == NVG_BEVEL)
         nvg__segment(dst++, l01x, l01y, l12x, l12y);
+      else if(ljoin == NVG_PIVOT) {
+        nvg__segment(dst++, l01x, l01y, p1->x, p1->y);
+        nvg__segment(dst++, p1->x, p1->y, l12x, l12y);
+      }
       lx = l12x; ly = l12y;
 
       // now right side path - note segment directions are reversed
@@ -1632,6 +1640,10 @@ static int nvg__expandStroke(NVGcontext* ctx, float strokeWidth, int lineCap, in
         rdst = nvg__arcJoin(rdst, r12x, r12y, r01x, r01y, p1->x, p1->y, w, ncap, -1);
       else if(rjoin == NVG_BEVEL)
         nvg__segment(--rdst, r12x, r12y, r01x, r01y);
+      else if(rjoin == NVG_PIVOT) {
+        nvg__segment(--rdst, p1->x, p1->y, r01x, r01y);
+        nvg__segment(--rdst, r12x, r12y, p1->x, p1->y);
+      }
       rx = r12x; ry = r12y;
 
       p0 = p1;
