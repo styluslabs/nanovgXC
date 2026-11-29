@@ -185,18 +185,26 @@ struct SWNVGcontext {
 };
 typedef struct SWNVGcontext SWNVGcontext;
 
+// sRGB-aware blending (NVG_SRGB): framebuffer is sRGB encoded; dst and src are converted to linear (11 bits),
+//  blended, and converted back - standard sRGB curve, as for a GL sRGB framebuffer (the linear segment near black
+//  also means 11 bits are enough; a pure power law, as used before, needs ~18 bits to resolve dark levels)
 #define LINEAR_TO_SRGB_DIV 2047
 static rgba32_t sRGBToLinear[256];
 static unsigned char linearToSRGB[LINEAR_TO_SRGB_DIV + 1];
-static float sRGBgamma = 2.31f;
 
 static void swnvg__sRGBLUTCalc()
 {
   int i;
-  for (i = 0; i < 256; ++i)
-    sRGBToLinear[i] = (rgba32_t)(0.5f + powf(i/255.0f, sRGBgamma)*LINEAR_TO_SRGB_DIV);
-  for (i = 0; i < LINEAR_TO_SRGB_DIV + 1; ++i)
-    linearToSRGB[i] = (unsigned char)(0.5f + powf(i/((float)LINEAR_TO_SRGB_DIV), 1/sRGBgamma)*255);
+  for (i = 0; i < 256; ++i) {
+    float c = i/255.0f;
+    float l = c <= 0.04045f ? c/12.92f : powf((c + 0.055f)/1.055f, 2.4f);
+    sRGBToLinear[i] = (rgba32_t)(0.5f + l*LINEAR_TO_SRGB_DIV);
+  }
+  for (i = 0; i < LINEAR_TO_SRGB_DIV + 1; ++i) {
+    float l = i/((float)LINEAR_TO_SRGB_DIV);
+    float c = l <= 0.0031308f ? 12.92f*l : 1.055f*powf(l, 1/2.4f) - 0.055f;
+    linearToSRGB[i] = (unsigned char)(0.5f + c*255);
+  }
 }
 
 static SWNVGmemPage* swnvg__nextPage(SWNVGthreadCtx* r, SWNVGmemPage* cur)
