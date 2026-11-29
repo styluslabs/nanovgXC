@@ -1426,7 +1426,6 @@ static void swnvg__rasterize(void* arg)
   for (i = 0; i < gl->ncalls; i++) {
     SWNVGcall* call = &gl->calls[i];
     if(call->bounds[0] <= r->x1 && call->bounds[1] <= r->y1 && call->bounds[2] >= r->x0 && call->bounds[3] >= r->y0) {
-      call->tex = swnvg__findTexture(gl, call->image);
       if(call->type == SWNVG_PAINT_ATLAS) {
         NVGvertex* verts = &gl->verts[call->triangleOffset];
         for(j = 0; j < call->triangleCount; j += 2) {
@@ -1452,6 +1451,9 @@ static void swnvg__renderFlush(void* uptr)
   if (gl->ncalls == 0) return;
   //NVG_LOG("renderFlush: %d calls, %d edges, %d quad verts\n", gl->ncalls, gl->nedges, gl->nverts);
   // we assume dest buffer has already been cleared -- for(i = 0; i < h; i++) memset(&dst[i*stride], 0, w*4);
+  // single threaded setup: calls are only read by rasterization threads
+  for (i = 0; i < gl->ncalls; i++)
+    gl->calls[i].tex = swnvg__findTexture(gl, gl->calls[i].image);
   if(nthreads > 1) {
     for(i = 0; i < nthreads; ++i)
       gl->poolSubmit(swnvg__sortEdges, &gl->threads[i]);
