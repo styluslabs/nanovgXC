@@ -179,6 +179,7 @@ struct SWNVGcontext {
   int xthreads;
   int ythreads;
   float* covtex;
+  struct SWNVGglyphCache* glyphCache;  // NVGSW_GLYPH_CACHE (nanovg_sw_glyphcache.h)
 };
 typedef struct SWNVGcontext SWNVGcontext;
 
@@ -811,7 +812,7 @@ static SWNVG_INLINE float superSDF(SWNVGtexture* tex, float s, float dr, float i
 }
 
 // atlas text: each glyph quad is drawn by computing an 8-bit coverage mask (from the summed or SDF atlas) and blending
-//  it
+//  it; w/ NVGSW_GLYPH_CACHE, masks are cached (nanovg_sw_glyphcache.h)
 
 // size of coverage mask for atlas quad (v00, v11) w/ origin x0 = ix + fracx, y0 = iy + fracy: pixels from ix to
 //  ceil(x1) inclusive; returns 0 if quad can't be drawn
@@ -910,6 +911,16 @@ static SWNVG_NOINLINE void swnvg__glyphCoverage(SWNVGcall* call, NVGvertex* v00,
     swnvg__glyphCoverageImpl(call, v00, v11, fracx, fracy, w, h, corners, out, 0);
 }
 
+// optional glyph coverage cache - hooks are no-ops w/o it
+#ifdef NVGSW_GLYPH_CACHE
+#include "nanovg_sw_glyphcache.h"
+#else
+#define swnvg__glyphCacheBuild(gl)  // flush, before rasterization
+#define swnvg__glyphCacheTextureChanged(gl, image)
+#define swnvg__glyphCacheDelete(gl)
+#define swnvg__glyphCacheMask(gl, idx) ((const SWNVGquadMask*)NULL)  // cached mask for quad idx
+#endif
+
 // blend coverage mask into framebuffer (clipped to call bounds and thread's tile); always inlined w/ constant linear
 static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, SWNVGcall* call, const SWNVGquadMask* qm,
     int bx0, int by0, int bx1, int by1, const int linear)
@@ -945,7 +956,12 @@ static SWNVG_INLINE void swnvg__rasterizeGlyphsImpl(SWNVGthreadCtx* r, SWNVGcall
     NVGvertex* v00 = &verts[2*i];
     NVGvertex* v11 = &verts[2*i+1];
     SWNVGquadMask qm;
-    // compute mask in r->glyphBuf (corner values for summed text, then mask)
+    const SWNVGquadMask* cached = swnvg__glyphCacheMask(gl, call->triangleOffset/2 + i);
+    if(cached) {
+      swnvg__blendGlyphMask(r, call, cached, bx0, by0, bx1, by1, linear);
+      continue;
+    }
+    // no cached mask: compute mask for exact position in r->glyphBuf (corner values for summed text, then mask)
     float fx0 = floorf(v00->x0), fy0 = floorf(v00->y0);
     float fracx = v00->x0 - fx0, fracy = v00->y0 - fy0;
     qm.x = (int)fx0;  qm.y = (int)fy0;
@@ -1074,6 +1090,7 @@ static int swnvg__renderDeleteTexture(void* uptr, int image)
   SWNVGcontext* gl = (SWNVGcontext*)uptr;
   SWNVGtexture* tex = swnvg__findTexture(gl, image);
   if(!tex) return 0;
+  swnvg__glyphCacheTextureChanged(gl, image);
   if(!(tex->flags & NVG_IMAGE_NOCOPY))
     free(tex->data);
   memset(tex, 0, sizeof(SWNVGtexture));
@@ -1085,6 +1102,7 @@ static int swnvg__renderUpdateTexture(void* uptr, int image, int x, int y, int w
   SWNVGcontext* gl = (SWNVGcontext*)uptr;
   SWNVGtexture* tex = swnvg__findTexture(gl, image);
   if(!tex) return 0;
+  swnvg__glyphCacheTextureChanged(gl, image);
   if(tex->type == NVG_TEXTURE_RGBA)
     swnvg__copyRGBAData(gl, tex, data);  // only full update for now
   else {
@@ -1535,6 +1553,7 @@ static void swnvg__renderFlush(void* uptr)
   // single threaded setup: calls are only read by rasterization threads
   for (i = 0; i < gl->ncalls; i++)
     gl->calls[i].tex = swnvg__findTexture(gl, gl->calls[i].image);
+  swnvg__glyphCacheBuild(gl);
   if(nthreads > 1) {
     for(i = 0; i < nthreads; ++i)
       gl->poolSubmit(swnvg__sortEdges, &gl->threads[i]);
@@ -1754,6 +1773,7 @@ static void swnvg__renderDelete(void* uptr)
     if (gl->textures[ii].id != 0 && (gl->textures[ii].flags & NVG_IMAGE_NOCOPY) == 0)
       free(gl->textures[ii].data);
   }
+  swnvg__glyphCacheDelete(gl);
   free(gl->threads);
   free(gl->covtex);
   free(gl->textures);
