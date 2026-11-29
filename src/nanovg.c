@@ -26,7 +26,6 @@
 #define NVG_MAX_FONTIMAGE_SIZE   2048
 #define NVG_MAX_FONTIMAGES       4
 
-#define NVG_INIT_COMMANDS_SIZE 256
 #define NVG_INIT_POINTS_SIZE 128
 #define NVG_INIT_PATHS_SIZE 16
 #define NVG_INIT_VERTS_SIZE 256
@@ -37,15 +36,6 @@
 #define NVG_COUNTOF(arr) (sizeof(arr) / sizeof(0[arr]))
 #define NVG_PIVOT (NVG_MITER + 1)  // internal line join type for inner corner of stroke (see nvg__expandStroke)
 
-
-enum NVGcommands {
-  NVG_MOVETO = 0,
-  NVG_LINETO = 1,
-  NVG_BEZIERTO = 2,
-  NVG_CLOSE = 3,  // commands >= NVG_CLOSE do not affect position
-  NVG_WINDING = 4,
-  NVG_RESTART = 5,
-};
 
 struct NVGstate {
   NVGcompositeOperationState compositeOperation;
@@ -88,16 +78,15 @@ struct NVGpathCache {
   NVGvertex* verts;
   int nverts;
   int cverts;
+  int nfinished;  // paths [0, nfinished) have been finished by nvg__flattenPaths
   float bounds[4];
 };
 typedef struct NVGpathCache NVGpathCache;
 
 struct NVGcontext {
   NVGparams params;
-  float* commands;
-  int ccommands;
-  int ncommands;
-  float commandx, commandy;
+  float commandx, commandy;  // current point (untransformed), for nvgQuadTo and nvgArcTo
+  int pendingMove;  // last path command was nvgMoveTo, so last path has only the moveTo point
   NVGstate states[NVG_MAX_STATES];
   int nstates;
   NVGpathCache* cache;
@@ -253,10 +242,6 @@ NVGcontext* nvgCreateInternal(NVGparams* params)
   for (i = 0; i < NVG_MAX_FONTIMAGES; i++)
     ctx->fontImages[i] = 0;
 
-  ctx->commands = (float*)malloc(sizeof(float)*NVG_INIT_COMMANDS_SIZE);
-  if (!ctx->commands) goto error;
-  ctx->ncommands = 0;
-  ctx->ccommands = NVG_INIT_COMMANDS_SIZE;
 
   ctx->cache = nvg__allocPathCache();
   if (ctx->cache == NULL) goto error;
@@ -305,7 +290,6 @@ void nvgDeleteInternal(NVGcontext* ctx)
 {
   int i;
   if (ctx == NULL) return;
-  if (ctx->commands != NULL) free(ctx->commands);
   if (ctx->cache != NULL) nvg__deletePathCache(ctx->cache);
 
   if (ctx->fs && !(ctx->params.flags & NVG_NO_FONTSTASH))
@@ -1092,64 +1076,12 @@ static float nvg__distPtSeg(float x, float y, float px, float py, float qx, floa
   return dx*dx + dy*dy;
 }
 
-static void nvg__appendCommands(NVGcontext* ctx, float* vals, int nvals)
-{
-  NVGstate* state = nvg__getState(ctx);
-  int i;
-
-  if (ctx->ncommands+nvals > ctx->ccommands) {
-    float* commands;
-    int ccommands = ctx->ncommands+nvals + ctx->ccommands/2;
-    commands = (float*)realloc(ctx->commands, sizeof(float)*ccommands);
-    if (commands == NULL) return;
-    ctx->commands = commands;
-    ctx->ccommands = ccommands;
-  }
-
-  if ((int)vals[0] < NVG_CLOSE) {
-    ctx->commandx = vals[nvals-2];
-    ctx->commandy = vals[nvals-1];
-  }
-
-  // transform commands
-  i = 0;
-  while (i < nvals) {
-    int cmd = (int)vals[i];
-    switch (cmd) {
-    case NVG_MOVETO:
-      nvgTransformPoint(&vals[i+1],&vals[i+2], state->xform, vals[i+1],vals[i+2]);
-      i += 3;
-      break;
-    case NVG_LINETO:
-      nvgTransformPoint(&vals[i+1],&vals[i+2], state->xform, vals[i+1],vals[i+2]);
-      i += 3;
-      break;
-    case NVG_BEZIERTO:
-      nvgTransformPoint(&vals[i+1],&vals[i+2], state->xform, vals[i+1],vals[i+2]);
-      nvgTransformPoint(&vals[i+3],&vals[i+4], state->xform, vals[i+3],vals[i+4]);
-      nvgTransformPoint(&vals[i+5],&vals[i+6], state->xform, vals[i+5],vals[i+6]);
-      i += 7;
-      break;
-    case NVG_CLOSE:
-      i++;
-      break;
-    case NVG_WINDING:
-      i += 2;
-      break;
-    default:  // NVG_RESTART
-      i++;
-    }
-  }
-
-  memcpy(&ctx->commands[ctx->ncommands], vals, nvals*sizeof(float));
-
-  ctx->ncommands += nvals;
-}
-
 static void nvg__clearPathCache(NVGcontext* ctx)
 {
   ctx->cache->npoints = 0;
   ctx->cache->npaths = 0;
+  ctx->cache->nfinished = 0;
+  ctx->pendingMove = 0;
 }
 
 static NVGpath* nvg__lastPath(NVGcontext* ctx)
@@ -1327,76 +1259,26 @@ static void nvg__tesselateBezier(NVGcontext* ctx,
   }
 }
 
+// path commands (nvgMoveTo, etc.) add points directly to the path cache (Bezier curves are flattened immediately);
+//  nvg__flattenPaths finishes paths when they are filled or stroked
 static void nvg__flattenPaths(NVGcontext* ctx)
 {
   NVGpathCache* cache = ctx->cache;
-  NVGpoint* last;
   NVGpoint* p0;
   NVGpoint* p1;
   NVGpoint* pts;
   NVGpath* path;
-  int i, j;
-  float* cp1;
-  float* cp2;
-  float* p;
+  int j;
 
-  if (cache->npaths > 0)
-    return;
-
-  // Flatten
-  i = 0;
-  while (i < ctx->ncommands) {
-    int cmd = (int)ctx->commands[i];
-    switch (cmd) {
-    case NVG_MOVETO:
-      // skip extraneous MOVETO ... this allows us to avoid removing a Mx,x l0,0 path
-      if (i+3 < ctx->ncommands && (int)ctx->commands[i+3] != NVG_MOVETO) {
-        nvg__addPath(ctx);
-        p = &ctx->commands[i+1];
-        nvg__addPoint(ctx, p[0], p[1]);
-      }
-      i += 3;
-      break;
-    case NVG_LINETO:
-      p = &ctx->commands[i+1];
-      nvg__addPoint(ctx, p[0], p[1]);  // note that p is not added if equal to previous point (w/in distTol)
-      i += 3;
-      break;
-    case NVG_BEZIERTO:
-      last = nvg__lastPoint(ctx);
-      if (last != NULL) {
-        cp1 = &ctx->commands[i+1];
-        cp2 = &ctx->commands[i+3];
-        p = &ctx->commands[i+5];
-        nvg__tesselateBezier(ctx, last->x,last->y, cp1[0],cp1[1], cp2[0],cp2[1], p[0],p[1], 0);
-      }
-      i += 7;
-      break;
-    case NVG_CLOSE:
-      path = nvg__lastPath(ctx);
-      if (path)
-        path->closed = 1;
-      i++;
-      break;
-    case NVG_WINDING:
-      path = nvg__lastPath(ctx);
-      if (path)
-        path->winding = (unsigned char)ctx->commands[i+1];
-      i += 2;
-      break;
-    case NVG_RESTART:
-      path = nvg__lastPath(ctx);
-      if (path)
-        path->restart = 1;
-      i++;
-      break;
-    default:
-      i++;
-    }
+  // a trailing moveTo w/o any following commands doesn't create a path
+  if (ctx->pendingMove) {
+    cache->npaths--;
+    cache->npoints--;
+    ctx->pendingMove = 0;
   }
 
   // check for closed paths and adjust winding direction if requested
-  for (j = 0; j < cache->npaths; j++) {
+  for (j = cache->nfinished; j < cache->npaths; j++) {
     path = &cache->paths[j];
     if (path->count <= 1)
       continue;
@@ -1419,6 +1301,7 @@ static void nvg__flattenPaths(NVGcontext* ctx)
         nvg__polyReverse(pts, path->count);
     }
   }
+  cache->nfinished = cache->npaths;
   // this is where we could store or print area info, i.e. bbox area/sum(polyArea) = overdraw ratio
 }
 
@@ -1812,37 +1695,57 @@ static int nvg__expandFill(NVGcontext* ctx)  //, float w, int lineJoin, float mi
 // Draw
 void nvgBeginPath(NVGcontext* ctx)
 {
-  ctx->ncommands = 0;
   nvg__clearPathCache(ctx);
 }
 
 void nvgMoveTo(NVGcontext* ctx, float x, float y)
 {
-  float vals[] = { NVG_MOVETO, x, y };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  NVGpathCache* cache = ctx->cache;
+  float tx, ty;
+  nvgTransformPoint(&tx, &ty, nvg__getState(ctx)->xform, x, y);
+  ctx->commandx = x;
+  ctx->commandy = y;
+  // moveTo directly following moveTo replaces it (no single point path)
+  if (ctx->pendingMove) {
+    cache->npaths--;
+    cache->npoints--;
+  }
+  nvg__addPath(ctx);
+  nvg__addPoint(ctx, tx, ty);
+  ctx->pendingMove = 1;
 }
 
 void nvgLineTo(NVGcontext* ctx, float x, float y)
 {
-  float vals[] = { NVG_LINETO, x, y };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  float tx, ty;
+  nvgTransformPoint(&tx, &ty, nvg__getState(ctx)->xform, x, y);
+  ctx->commandx = x;
+  ctx->commandy = y;
+  ctx->pendingMove = 0;
+  nvg__addPoint(ctx, tx, ty);  // note that point is not added if equal to previous point (w/in distTol)
 }
 
 void nvgBezierTo(NVGcontext* ctx, float c1x, float c1y, float c2x, float c2y, float x, float y)
 {
-  float vals[] = { NVG_BEZIERTO, c1x, c1y, c2x, c2y, x, y };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  const float* t = nvg__getState(ctx)->xform;
+  NVGpoint* last = nvg__lastPoint(ctx);
+  float tc1x, tc1y, tc2x, tc2y, tx, ty;
+  ctx->commandx = x;
+  ctx->commandy = y;
+  ctx->pendingMove = 0;
+  if (last == NULL) return;
+  nvgTransformPoint(&tc1x, &tc1y, t, c1x, c1y);
+  nvgTransformPoint(&tc2x, &tc2y, t, c2x, c2y);
+  nvgTransformPoint(&tx, &ty, t, x, y);
+  nvg__tesselateBezier(ctx, last->x,last->y, tc1x,tc1y, tc2x,tc2y, tx,ty, 0);
 }
 
 void nvgQuadTo(NVGcontext* ctx, float cx, float cy, float x, float y)
 {
   float x0 = ctx->commandx;
   float y0 = ctx->commandy;
-  float vals[] = { NVG_BEZIERTO,
-      x0 + 2.0f/3.0f*(cx - x0), y0 + 2.0f/3.0f*(cy - y0),
-      x + 2.0f/3.0f*(cx - x), y + 2.0f/3.0f*(cy - y),
-      x, y };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  nvgBezierTo(ctx, x0 + 2.0f/3.0f*(cx - x0), y0 + 2.0f/3.0f*(cy - y0),
+      x + 2.0f/3.0f*(cx - x), y + 2.0f/3.0f*(cy - y), x, y);
 }
 
 void nvgArcTo(NVGcontext* ctx, float x1, float y1, float x2, float y2, float radius)
@@ -1851,7 +1754,7 @@ void nvgArcTo(NVGcontext* ctx, float x1, float y1, float x2, float y2, float rad
   float y0 = ctx->commandy;
   float dx0,dy0, dx1,dy1, a, d, cx,cy, a0,a1;
   int dir;
-  if (ctx->ncommands == 0) return;
+  if (ctx->cache->npaths == 0) return;
 
   // Handle degenerate cases.
   if (nvg__ptEquals(x0,y0, x1,y1, ctx->distTol) ||
@@ -1900,14 +1803,27 @@ void nvgArcTo(NVGcontext* ctx, float x1, float y1, float x2, float y2, float rad
 
 void nvgClosePath(NVGcontext* ctx)
 {
-  float vals[] = { NVG_CLOSE };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  NVGpath* path = nvg__lastPath(ctx);
+  ctx->pendingMove = 0;
+  if (path)
+    path->closed = 1;
 }
 
 void nvgPathWinding(NVGcontext* ctx, int dir)
 {
-  float vals[] = { NVG_WINDING, (float)dir };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  NVGpath* path = nvg__lastPath(ctx);
+  ctx->pendingMove = 0;
+  if (path)
+    path->winding = (unsigned char)dir;
+}
+
+// mark start of new path (and not just subpath) - see nvg__drawSTBTTGlyph
+static void nvg__pathRestart(NVGcontext* ctx)
+{
+  NVGpath* path = nvg__lastPath(ctx);
+  ctx->pendingMove = 0;
+  if (path)
+    path->restart = 1;
 }
 
 void nvgArc(NVGcontext* ctx, float cx, float cy, float r, float a0, float a1, int dir)
@@ -1915,9 +1831,8 @@ void nvgArc(NVGcontext* ctx, float cx, float cy, float r, float a0, float a1, in
   float a = 0, da = 0, hda = 0, kappa = 0;
   float dx = 0, dy = 0, x = 0, y = 0, tanx = 0, tany = 0;
   float px = 0, py = 0, ptanx = 0, ptany = 0;
-  float vals[3 + 5*7 + 100];
-  int i, ndivs, nvals;
-  int move = ctx->ncommands > 0 ? NVG_LINETO : NVG_MOVETO;
+  int i, ndivs;
+  int line = ctx->cache->npaths > 0;  // line to start of arc if there is a current path, else move
 
   // Clamp angles
   da = a1 - a0;
@@ -1943,7 +1858,6 @@ void nvgArc(NVGcontext* ctx, float cx, float cy, float r, float a0, float a1, in
   if (dir == NVG_CCW)
     kappa = -kappa;
 
-  nvals = 0;
   for (i = 0; i <= ndivs; i++) {
     a = a0 + da * (i/(float)ndivs);
     dx = nvg__cosf(a);
@@ -1954,37 +1868,26 @@ void nvgArc(NVGcontext* ctx, float cx, float cy, float r, float a0, float a1, in
     tany = dx*r*kappa;
 
     if (i == 0) {
-      vals[nvals++] = (float)move;
-      vals[nvals++] = x;
-      vals[nvals++] = y;
-    } else {
-      vals[nvals++] = NVG_BEZIERTO;
-      vals[nvals++] = px+ptanx;
-      vals[nvals++] = py+ptany;
-      vals[nvals++] = x-tanx;
-      vals[nvals++] = y-tany;
-      vals[nvals++] = x;
-      vals[nvals++] = y;
-    }
+      if (line)
+        nvgLineTo(ctx, x, y);
+      else
+        nvgMoveTo(ctx, x, y);
+    } else
+      nvgBezierTo(ctx, px+ptanx, py+ptany, x-tanx, y-tany, x, y);
     px = x;
     py = y;
     ptanx = tanx;
     ptany = tany;
   }
-
-  nvg__appendCommands(ctx, vals, nvals);
 }
 
 void nvgRect(NVGcontext* ctx, float x, float y, float w, float h)
 {
-  float vals[] = {
-    NVG_MOVETO, x,y,
-    NVG_LINETO, x,y+h,
-    NVG_LINETO, x+w,y+h,
-    NVG_LINETO, x+w,y,
-    NVG_CLOSE
-  };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  nvgMoveTo(ctx, x, y);
+  nvgLineTo(ctx, x, y+h);
+  nvgLineTo(ctx, x+w, y+h);
+  nvgLineTo(ctx, x+w, y);
+  nvgClosePath(ctx);
 }
 
 void nvgRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, float r)
@@ -2004,33 +1907,27 @@ void nvgRoundedRectVarying(NVGcontext* ctx, float x, float y, float w, float h, 
     float rxBR = nvg__minf(radBottomRight, halfw) * nvg__signf(w), ryBR = nvg__minf(radBottomRight, halfh) * nvg__signf(h);
     float rxTR = nvg__minf(radTopRight, halfw) * nvg__signf(w), ryTR = nvg__minf(radTopRight, halfh) * nvg__signf(h);
     float rxTL = nvg__minf(radTopLeft, halfw) * nvg__signf(w), ryTL = nvg__minf(radTopLeft, halfh) * nvg__signf(h);
-    float vals[] = {
-      NVG_MOVETO, x, y + ryTL,
-      NVG_LINETO, x, y + h - ryBL,
-      NVG_BEZIERTO, x, y + h - ryBL*(1 - NVG_KAPPA90), x + rxBL*(1 - NVG_KAPPA90), y + h, x + rxBL, y + h,
-      NVG_LINETO, x + w - rxBR, y + h,
-      NVG_BEZIERTO, x + w - rxBR*(1 - NVG_KAPPA90), y + h, x + w, y + h - ryBR*(1 - NVG_KAPPA90), x + w, y + h - ryBR,
-      NVG_LINETO, x + w, y + ryTR,
-      NVG_BEZIERTO, x + w, y + ryTR*(1 - NVG_KAPPA90), x + w - rxTR*(1 - NVG_KAPPA90), y, x + w - rxTR, y,
-      NVG_LINETO, x + rxTL, y,
-      NVG_BEZIERTO, x + rxTL*(1 - NVG_KAPPA90), y, x, y + ryTL*(1 - NVG_KAPPA90), x, y + ryTL,
-      NVG_CLOSE
-    };
-    nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+    nvgMoveTo(ctx, x, y + ryTL);
+    nvgLineTo(ctx, x, y + h - ryBL);
+    nvgBezierTo(ctx, x, y + h - ryBL*(1 - NVG_KAPPA90), x + rxBL*(1 - NVG_KAPPA90), y + h, x + rxBL, y + h);
+    nvgLineTo(ctx, x + w - rxBR, y + h);
+    nvgBezierTo(ctx, x + w - rxBR*(1 - NVG_KAPPA90), y + h, x + w, y + h - ryBR*(1 - NVG_KAPPA90), x + w, y + h - ryBR);
+    nvgLineTo(ctx, x + w, y + ryTR);
+    nvgBezierTo(ctx, x + w, y + ryTR*(1 - NVG_KAPPA90), x + w - rxTR*(1 - NVG_KAPPA90), y, x + w - rxTR, y);
+    nvgLineTo(ctx, x + rxTL, y);
+    nvgBezierTo(ctx, x + rxTL*(1 - NVG_KAPPA90), y, x, y + ryTL*(1 - NVG_KAPPA90), x, y + ryTL);
+    nvgClosePath(ctx);
   }
 }
 
 void nvgEllipse(NVGcontext* ctx, float cx, float cy, float rx, float ry)
 {
-  float vals[] = {
-    NVG_MOVETO, cx-rx, cy,
-    NVG_BEZIERTO, cx-rx, cy+ry*NVG_KAPPA90, cx-rx*NVG_KAPPA90, cy+ry, cx, cy+ry,
-    NVG_BEZIERTO, cx+rx*NVG_KAPPA90, cy+ry, cx+rx, cy+ry*NVG_KAPPA90, cx+rx, cy,
-    NVG_BEZIERTO, cx+rx, cy-ry*NVG_KAPPA90, cx+rx*NVG_KAPPA90, cy-ry, cx, cy-ry,
-    NVG_BEZIERTO, cx-rx*NVG_KAPPA90, cy-ry, cx-rx, cy-ry*NVG_KAPPA90, cx-rx, cy,
-    NVG_CLOSE
-  };
-  nvg__appendCommands(ctx, vals, NVG_COUNTOF(vals));
+  nvgMoveTo(ctx, cx-rx, cy);
+  nvgBezierTo(ctx, cx-rx, cy+ry*NVG_KAPPA90, cx-rx*NVG_KAPPA90, cy+ry, cx, cy+ry);
+  nvgBezierTo(ctx, cx+rx*NVG_KAPPA90, cy+ry, cx+rx, cy+ry*NVG_KAPPA90, cx+rx, cy);
+  nvgBezierTo(ctx, cx+rx, cy-ry*NVG_KAPPA90, cx+rx*NVG_KAPPA90, cy-ry, cx, cy-ry);
+  nvgBezierTo(ctx, cx-rx*NVG_KAPPA90, cy-ry, cx-rx, cy-ry*NVG_KAPPA90, cx-rx, cy);
+  nvgClosePath(ctx);
 }
 
 void nvgCircle(NVGcontext* ctx, float cx, float cy, float r)
@@ -2318,10 +2215,8 @@ static void nvg__drawSTBTTGlyph(NVGcontext* ctx, stbtt_fontinfo* font, int glyph
     if (points[i].type == STBTT_vmove) {
       nvgMoveTo(ctx, points[i].x, points[i].y);
       nvgPathWinding(ctx, NVG_AUTOW);
-      if(i == 0) {
-        float restart[] = { NVG_RESTART };  // flag indicating start of new path (and not just subpath)
-        nvg__appendCommands(ctx, restart, 1);
-      }
+      if(i == 0)
+        nvg__pathRestart(ctx);  // flag indicating start of new path (and not just subpath)
     }
     else if (points[i].type == STBTT_vline)
       nvgLineTo(ctx, points[i].x, points[i].y);
