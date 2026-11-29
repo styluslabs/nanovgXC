@@ -378,12 +378,24 @@ static float swnvg__absf(float a) { return a >= 0.0f ? a : -a; }
 #define COLOR3(c) ((c >> 24) & 0xff)
 #define RGBA32_IS_OPAQUE(c) ((c & 0xFF000000) == 0xFF000000)
 
+// force inlining - used to get specialized copies of loops for constant arguments (GCC -O2 doesn't clone or unswitch)
+#ifdef _MSC_VER
+#define SWNVG_INLINE __forceinline
+#else
+#define SWNVG_INLINE inline __attribute__((always_inline))
+#endif
+#ifdef _MSC_VER
+#define SWNVG_NOINLINE __declspec(noinline)
+#else
+#define SWNVG_NOINLINE __attribute__((noinline))
+#endif
+
 // all modern compilers appear to have built-in optimizations like this for x/255 and other const division
 //static inline int swnvg__div255(int x) { return ((x+1) * 257) >> 16 } ;  // this isn't exact in general
 
 // note that we assume color is not premultiplied and do the equivalent of
 //  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-static void swnvg__blendSRGB(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
+static SWNVG_INLINE void swnvg__blendSRGB(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
 {
   int srca = (cover * ca)/255;
   int ia = 255 - srca;
@@ -399,7 +411,7 @@ static void swnvg__blendSRGB(unsigned char* dst, int cover, int cr, int cg, int 
   dst[3] = (unsigned char)a;
 }
 
-static void swnvg__blendLinear(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
+static SWNVG_INLINE void swnvg__blendLinear(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
 {
   unsigned int d0 = sRGBToLinear[dst[0]];
   unsigned int d1 = sRGBToLinear[dst[1]];
@@ -420,7 +432,7 @@ static void swnvg__blendLinear(unsigned char* dst, int cover, int cr, int cg, in
   dst[3] = (unsigned char)a;
 }
 
-static void swnvg__blend(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+static SWNVG_INLINE void swnvg__blend(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
 {
   linear ? swnvg__blendLinear(dst, cover, cr, cg, cb, ca) : swnvg__blendSRGB(dst, cover, cr, cg, cb, ca);
 }
@@ -438,7 +450,7 @@ static void swnvg__blend8888(unsigned char* dst, int cover, int cr, int cg, int 
 }
 
 // assumes color is opaque
-static void swnvg__blendOpaque(unsigned char* dst, int cover, rgba32_t rgba, int linear)
+static SWNVG_INLINE void swnvg__blendOpaque(unsigned char* dst, int cover, rgba32_t rgba, int linear)
 {
   if(cover == 255)
     *(rgba32_t*)dst = rgba;
@@ -1050,6 +1062,80 @@ static float distToEdge2(float dx, float dy, float invl2, float px, float py)
   return qx*qx + qy*qy;
 }
 
+// accumulated winding (signed area) -> 8-bit coverage; even-odd uses triangle wave 1 - |mod(W, 2) - 1| (same as GL)
+static SWNVG_INLINE int swnvg__coverToInt(float cover, const int evenodd)
+{
+  float a = fabsf(cover);
+  if(evenodd) {
+    a -= 2.0f*floorf(0.5f*a);
+    a = a > 1.0f ? 2.0f - a : a;
+  }
+  return swnvg__mini(a*255 + 0.5f, 255);
+}
+
+enum { SWNVG_RESOLVE_OPAQUE, SWNVG_RESOLVE_BLEND, SWNVG_RESOLVE_SCANLINE };
+
+// resolve XC coverage deltas for rows yb0..yb1 and fill: OPAQUE/BLEND = solid color (opaque or not) blended
+//  directly; SCANLINE = coverage written to r->scanline for swnvg__scanlineSolid (images, gradients, scissor, blend
+//  func).  linear: sRGB-correct blending (NVG_SRGB).  Always inlined w/ constant mode, evenodd and linear, so each
+//  combination gets its own loop w/o branches on them
+static SWNVG_INLINE void swnvg__resolveXC(SWNVGthreadCtx* r, SWNVGcall* call, int xb1, int yb0, int yb1,
+    const int mode, const int evenodd, const int linear)
+{
+  int i, iy;
+  SWNVGcontext* gl = r->context;
+  int* lims = &r->lineLimits[2*(yb0 - r->y0)];
+  rgba32_t c = call->innerCol;
+  for(iy = yb0; iy <= yb1; ++iy) {
+    float cover = 0;
+    int icover = 0;
+    int count = swnvg__mini(lims[1], xb1) - lims[0] + 1;
+    unsigned char* dst = &gl->bitmap[iy*gl->stride + lims[0]*4];
+    float* dcover = &gl->covtex[iy*gl->width + lims[0]];
+    unsigned char* sl = r->scanline;
+    for(i = 0; i < count; ++i) {
+      if(dcover[i] != 0) {
+        cover += dcover[i];
+        icover = swnvg__coverToInt(cover, evenodd);
+        dcover[i] = 0;
+      }
+      if(mode == SWNVG_RESOLVE_SCANLINE)
+        sl[i] = icover;
+      else if(icover > 0) {
+        if(mode == SWNVG_RESOLVE_OPAQUE)
+          swnvg__blendOpaque(&dst[4*i], icover, c, linear);
+        else
+          swnvg__blend(&dst[4*i], icover, COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
+      }
+    }
+    if(mode == SWNVG_RESOLVE_SCANLINE)
+      swnvg__scanlineSolid(dst, count, sl, lims[0], iy, call);
+    lims[0] = gl->width; lims[1] = 0;  // reset limits for this scanline
+    lims += 2;
+  }
+}
+
+// fill: dispatch to a specialized copy of the resolve loop, so it has no branches on per-call flags; not inlined
+//  into swnvg__rasterizeXC, so the specialized copies (w/ blending inlined) don't affect code for the edge loop
+static SWNVG_NOINLINE void swnvg__fillXC(SWNVGthreadCtx* r, SWNVGcall* call, int xb1, int yb0, int yb1)
+{
+  int evenodd = (call->flags & NVG_PATH_EVENODD) ? 1 : 0;
+  int complex = call->type != SWNVG_PAINT_COLOR || call->flags & NVG_PATH_SCISSOR || call->flags & NVG_PATH_BLENDFUNC;
+  int linear = (call->flags & NVG_SRGB) ? 1 : 0;
+#define SWNVG__RESOLVE(mode, evenodd, linear) swnvg__resolveXC(r, call, xb1, yb0, yb1, mode, evenodd, linear)
+  if(complex)
+    evenodd ? SWNVG__RESOLVE(SWNVG_RESOLVE_SCANLINE, 1, 0) : SWNVG__RESOLVE(SWNVG_RESOLVE_SCANLINE, 0, 0);
+  else if(RGBA32_IS_OPAQUE(call->innerCol)) {
+    if(linear) evenodd ? SWNVG__RESOLVE(SWNVG_RESOLVE_OPAQUE, 1, 1) : SWNVG__RESOLVE(SWNVG_RESOLVE_OPAQUE, 0, 1);
+    else evenodd ? SWNVG__RESOLVE(SWNVG_RESOLVE_OPAQUE, 1, 0) : SWNVG__RESOLVE(SWNVG_RESOLVE_OPAQUE, 0, 0);
+  }
+  else {
+    if(linear) evenodd ? SWNVG__RESOLVE(SWNVG_RESOLVE_BLEND, 1, 1) : SWNVG__RESOLVE(SWNVG_RESOLVE_BLEND, 0, 1);
+    else evenodd ? SWNVG__RESOLVE(SWNVG_RESOLVE_BLEND, 1, 0) : SWNVG__RESOLVE(SWNVG_RESOLVE_BLEND, 0, 0);
+  }
+#undef SWNVG__RESOLVE
+}
+
 static void swnvg__rasterizeXC(SWNVGthreadCtx* r, SWNVGcall* call)
 {
   int i, ix, iy;  //, ix0, iy0, iy1, ix1;
@@ -1071,7 +1157,7 @@ static void swnvg__rasterizeXC(SWNVGthreadCtx* r, SWNVGcall* call)
     float ymin = swnvg__minf(edge->y0, edge->y1);
     float ymax = swnvg__maxf(edge->y0, edge->y1);
     int iymin = swnvg__maxi((int)ymin, yb0);
-    int iymax = swnvg__mini((int)ymax, yb1);
+    int iymax = swnvg__mini((int)floorf(ymax), yb1);  // floor: edge ending above row 0 (ymax in (-1,0)) must be skipped
     float invslope = (edge->x1 - edge->x0)/(edge->y1 - edge->y0);
     // x coords at top and bottom of current row
     float xtop = edge->y0 > edge->y1 ? edge->x1 : edge->x0;
@@ -1176,60 +1262,7 @@ static void swnvg__rasterizeXC(SWNVGthreadCtx* r, SWNVGcall* call)
     }
   }
   else {
-    // fill
-    int* lims = &r->lineLimits[2*(yb0 - r->y0)];
-    int linear = call->flags & NVG_SRGB ? 1 : 0;
-    int complex = call->type != SWNVG_PAINT_COLOR || call->flags & NVG_PATH_SCISSOR || call->flags & NVG_PATH_BLENDFUNC;
-    rgba32_t c = call->innerCol;
-    for(iy = yb0; iy <= yb1; ++iy) {
-      float cover = 0;
-      int icover = 0;
-      int count = swnvg__mini(lims[1], xb1) - lims[0] + 1;
-      unsigned char* dst = &gl->bitmap[iy*gl->stride + lims[0]*4];
-      float* dcover = &gl->covtex[iy*gl->width + lims[0]];
-
-      if (!complex) {
-        // handle solid color directly for better performance
-        if(RGBA32_IS_OPAQUE(c)) {
-          for(i = 0; i < count; ++i, ++dcover, dst += 4) {
-            if(*dcover != 0) {
-              cover += *dcover;
-              icover = swnvg__mini(fabsf(cover)*255 + 0.5f, 255);
-              *dcover = 0;
-            }
-            if(icover > 0)
-              swnvg__blendOpaque(dst, icover, c, linear);
-          }
-        }
-        else {
-          for(i = 0; i < count; ++i, ++dcover, dst += 4) {
-            if(*dcover != 0) {
-              cover += *dcover;
-              icover = swnvg__mini(fabsf(cover)*255 + 0.5f, 255);
-              *dcover = 0;
-            }
-            if(icover > 0)
-              swnvg__blend(dst, icover, COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
-          }
-        }
-      }
-      else {
-        // images and gradients
-        unsigned char* sl = r->scanline;
-        for(i = 0; i < count; ++i, ++dcover, ++sl) {
-          if(*dcover != 0) {
-            cover += *dcover;
-            icover = swnvg__mini(fabsf(cover)*255 + 0.5f, 255);
-            *dcover = 0;
-          }
-          *sl = icover;
-        }
-        swnvg__scanlineSolid(dst, count, r->scanline, lims[0], iy, call);
-      }
-
-      lims[0] = gl->width; lims[1] = 0;  // reset limits for this scanline
-      lims += 2;
-    }
+    swnvg__fillXC(r, call, xb1, yb0, yb1);
   }
 }
 
@@ -1520,7 +1553,7 @@ static void swnvg__renderFill(void* uptr, NVGpaint* paint, NVGcompositeOperation
        compOp.dstRGB != NVG_ONE_MINUS_SRC_ALPHA || compOp.dstAlpha != NVG_ONE_MINUS_SRC_ALPHA) {
     call->flags |= NVG_PATH_BLENDFUNC;
   }
-  if ((gl->flags & NVGSW_PATHS_XC) && !(call->flags & NVG_PATH_NO_AA) && !(call->flags & NVG_PATH_EVENODD)) {
+  if (gl->flags & NVGSW_PATHS_XC) {
     call->flags |= NVG_PATH_XC;
     if(!gl->covtex) {
       size_t n = gl->width * gl->height * sizeof(float);
