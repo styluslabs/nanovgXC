@@ -413,16 +413,32 @@ static float swnvg__absf(float a) { return a >= 0.0f ? a : -a; }
 // all modern compilers appear to have built-in optimizations like this for x/255 and other const division
 //static inline int swnvg__div255(int x) { return ((x+1) * 257) >> 16 } ;  // this isn't exact in general
 
+// source color for blending: sRGB components and, for sRGB-aware (linear) blending, their linear values - computed
+//  once per call (or per pixel for images and gradients), so blend loops don't reload sRGBToLinear for every pixel
+//  (the compiler can't keep them in registers since writes to dst may alias the table)
+typedef struct SWNVGsrc { int r, g, b, a, lr, lg, lb; } SWNVGsrc;
+
+static SWNVG_INLINE SWNVGsrc swnvg__srcColor(int r, int g, int b, int a, int linear)
+{
+  SWNVGsrc src = {r, g, b, a, 0, 0, 0};
+  if(linear) {
+    src.lr = sRGBToLinear[r];
+    src.lg = sRGBToLinear[g];
+    src.lb = sRGBToLinear[b];
+  }
+  return src;
+}
+
 // note that we assume color is not premultiplied and do the equivalent of
 //  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-static SWNVG_INLINE void swnvg__blendSRGB(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
+static SWNVG_INLINE void swnvg__blendSRGB(unsigned char* dst, int cover, const SWNVGsrc* src)
 {
-  int srca = (cover * ca)/255;
+  int srca = (cover * src->a)/255;
   int ia = 255 - srca;
   // src over blend
-  int r = (srca*cr + ia*(unsigned int)dst[0])/255;
-  int g = (srca*cg + ia*(unsigned int)dst[1])/255;
-  int b = (srca*cb + ia*(unsigned int)dst[2])/255;
+  int r = (srca*src->r + ia*(unsigned int)dst[0])/255;
+  int g = (srca*src->g + ia*(unsigned int)dst[1])/255;
+  int b = (srca*src->b + ia*(unsigned int)dst[2])/255;
   int a = srca + (ia*(unsigned int)dst[3])/255;  // *ca
   // write
   dst[0] = (unsigned char)r;
@@ -431,19 +447,16 @@ static SWNVG_INLINE void swnvg__blendSRGB(unsigned char* dst, int cover, int cr,
   dst[3] = (unsigned char)a;
 }
 
-static SWNVG_INLINE void swnvg__blendLinear(unsigned char* dst, int cover, int cr, int cg, int cb, int ca)
+static SWNVG_INLINE void swnvg__blendLinear(unsigned char* dst, int cover, const SWNVGsrc* src)
 {
   unsigned int d0 = sRGBToLinear[dst[0]];
   unsigned int d1 = sRGBToLinear[dst[1]];
   unsigned int d2 = sRGBToLinear[dst[2]];
-  unsigned int s0 = sRGBToLinear[cr];
-  unsigned int s1 = sRGBToLinear[cg];
-  unsigned int s2 = sRGBToLinear[cb];
-  int srca = (cover * ca)/255;
+  int srca = (cover * src->a)/255;
   int ia = 255 - srca;
-  int r = (srca*s0 + ia*d0)/255;
-  int g = (srca*s1 + ia*d1)/255;
-  int b = (srca*s2 + ia*d2)/255;
+  int r = (srca*src->lr + ia*d0)/255;
+  int g = (srca*src->lg + ia*d1)/255;
+  int b = (srca*src->lb + ia*d2)/255;
   int a = srca + (ia*(unsigned int)dst[3])/255;  //*ca
   // write to bitmap
   dst[0] = linearToSRGB[r];  // swnvg__mini(r, 2047)];  -- clamping only needed for premultiplication w/
@@ -452,37 +465,48 @@ static SWNVG_INLINE void swnvg__blendLinear(unsigned char* dst, int cover, int c
   dst[3] = (unsigned char)a;
 }
 
-static SWNVG_INLINE void swnvg__blend(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+static SWNVG_INLINE void swnvg__blend(unsigned char* dst, int cover, const SWNVGsrc* src, int linear)
 {
-  linear ? swnvg__blendLinear(dst, cover, cr, cg, cb, ca) : swnvg__blendSRGB(dst, cover, cr, cg, cb, ca);
+  linear ? swnvg__blendLinear(dst, cover, src) : swnvg__blendSRGB(dst, cover, src);
 }
 
 // force-inlined version for loops specialized on linear (text); swnvg__blend8888 (not inlined) for other callers:
 //  w/ inlining forced, or GCC partially inlining it, image and gradient fills (swnvg__scanlineSolid) were 3-5% slower
-static SWNVG_INLINE void swnvg__blend8888Inl(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+static SWNVG_INLINE void swnvg__blend8888Inl(unsigned char* dst, int cover, const SWNVGsrc* src, int linear)
 {
-  if(cover == 255 && ca == 255) {
-    dst[0] = (unsigned char)cr;
-    dst[1] = (unsigned char)cg;
-    dst[2] = (unsigned char)cb;
+  if(cover == 255 && src->a == 255) {
+    dst[0] = (unsigned char)src->r;
+    dst[1] = (unsigned char)src->g;
+    dst[2] = (unsigned char)src->b;
     dst[3] = 255;
   }
   else
-    swnvg__blend(dst, cover, cr, cg, cb, ca, linear);
+    swnvg__blend(dst, cover, src, linear);
 }
 
-static SWNVG_NOINLINE void swnvg__blend8888(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+// for colors varying per pixel (images, gradients): src converted to linear only if needed
+static SWNVG_NOINLINE void swnvg__blend8888(unsigned char* dst, int cover, int r, int g, int b, int a, int linear)
 {
-  swnvg__blend8888Inl(dst, cover, cr, cg, cb, ca, linear);
+  if(cover == 255 && a == 255) {
+    dst[0] = (unsigned char)r;
+    dst[1] = (unsigned char)g;
+    dst[2] = (unsigned char)b;
+    dst[3] = 255;
+  }
+  else {
+    SWNVGsrc src = swnvg__srcColor(r, g, b, a, linear);
+    swnvg__blend(dst, cover, &src, linear);
+  }
 }
 
-// assumes color is opaque
-static SWNVG_INLINE void swnvg__blendOpaque(unsigned char* dst, int cover, rgba32_t rgba, int linear)
+// assumes color is opaque; rgba = src in framebuffer format
+static SWNVG_INLINE void swnvg__blendOpaque(unsigned char* dst, int cover, rgba32_t rgba, const SWNVGsrc* src,
+    int linear)
 {
   if(cover == 255)
     *(rgba32_t*)dst = rgba;
   else
-    swnvg__blend(dst, cover, COLOR0(rgba), COLOR1(rgba), COLOR2(rgba), COLOR3(rgba), linear);
+    swnvg__blend(dst, cover, src, linear);
 }
 
 static rgba32_t texelFetchRGBA32(SWNVGtexture* tex, int x, int y)
@@ -570,17 +594,18 @@ static void swnvg__scanlineSolid(unsigned char* dst, int count, unsigned char* c
   // note r,g,b may not actually be R,G,B (in particular, R and G could be switched)
   if (call->type == SWNVG_PAINT_COLOR) {
     rgba32_t c = call->innerCol;
+    SWNVGsrc src = swnvg__srcColor(COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
     if(call->flags & NVG_PATH_BLENDFUNC) {
       for(i = 0; i < count; ++i, dst += 4)
         swnvg__blendWithFunc(&call->blendFunc, dst, *cover++, c, linear);
     }
     else if(RGBA32_IS_OPAQUE(c)) {
       for(i = 0; i < count; ++i, dst += 4)
-        swnvg__blendOpaque(dst, *cover++, c, linear);
+        swnvg__blendOpaque(dst, *cover++, c, &src, linear);
     }
     else {
       for(i = 0; i < count; ++i, dst += 4)
-        swnvg__blend(dst, *cover++, COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
+        swnvg__blend(dst, *cover++, &src, linear);
     }
   } else if (call->type == SWNVG_PAINT_IMAGE) {
     rgba32_t* img = (rgba32_t*)call->tex->data;
@@ -597,10 +622,12 @@ static void swnvg__scanlineSolid(unsigned char* dst, int count, unsigned char* c
         int imgx = swnvg__clampi((int)(0.5f + qx), 0, call->tex->width-1);
         int imgy = swnvg__clampi((int)(0.5f + qy), 0, call->tex->height-1);
         rgba32_t c = img[imgy*call->tex->width + imgx];
-        if(RGBA32_IS_OPAQUE(c))
-          swnvg__blendOpaque(dst, alpha, c, linear);
-        else
-          swnvg__blend(dst, alpha, COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
+        if(RGBA32_IS_OPAQUE(c) && alpha == 255)
+          *(rgba32_t*)dst = c;
+        else {
+          SWNVGsrc src = swnvg__srcColor(COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
+          swnvg__blend(dst, alpha, &src, linear);
+        }
       }
       else
         swnvg__lerpAndBlend(dst, alpha, call->tex, qx, qy, linear);
@@ -932,15 +959,11 @@ static SWNVG_NOINLINE void swnvg__glyphCoverage(SWNVGcall* call, NVGvertex* v00,
 #endif
 
 // blend coverage mask into framebuffer (clipped to call bounds and thread's tile); always inlined w/ constant linear
-static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, SWNVGcall* call, const SWNVGquadMask* qm,
+static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, const SWNVGsrc* color, const SWNVGquadMask* qm,
     int bx0, int by0, int bx1, int by1, const int linear)
 {
   SWNVGcontext* gl = r->context;
   int x, y;
-  int cr = COLOR0(call->innerCol);
-  int cg = COLOR1(call->innerCol);
-  int cb = COLOR2(call->innerCol);
-  int ca = COLOR3(call->innerCol);
   int xmin = swnvg__maxi(bx0, qm->x), xmax = swnvg__mini(bx1, qm->x + qm->w - 1);
   int ymin = swnvg__maxi(by0, qm->y), ymax = swnvg__mini(by1, qm->y + qm->h - 1);
   for(y = ymin; y <= ymax; ++y) {
@@ -950,7 +973,7 @@ static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, SWNVGcall* cal
     const unsigned char* src = qm->data + (y - qm->y)*qm->w + (x0 - qm->x);
     for(x = x0; x <= x1; ++x, ++src, dst += 4) {
       if(*src)
-        swnvg__blend8888Inl(dst, *src, cr, cg, cb, ca, linear);
+        swnvg__blend8888Inl(dst, *src, color, linear);
     }
   }
 }
@@ -964,13 +987,15 @@ static SWNVG_INLINE void swnvg__rasterizeGlyphsImpl(SWNVGthreadCtx* r, SWNVGcall
   NVGvertex* verts = &gl->verts[call->triangleOffset];
   int bx0 = swnvg__maxi(call->bounds[0], r->x0), by0 = swnvg__maxi(call->bounds[1], r->y0);
   int bx1 = swnvg__mini(call->bounds[2], r->x1), by1 = swnvg__mini(call->bounds[3], r->y1);
+  rgba32_t c = call->innerCol;
+  SWNVGsrc color = swnvg__srcColor(COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
   for(i = 0; i < nquads; ++i) {
     NVGvertex* v00 = &verts[2*i];
     NVGvertex* v11 = &verts[2*i+1];
     SWNVGquadMask qm;
     const SWNVGquadMask* cached = swnvg__glyphCacheMask(gl, call->triangleOffset/2 + i);
     if(cached) {
-      swnvg__blendGlyphMask(r, call, cached, bx0, by0, bx1, by1, linear);
+      swnvg__blendGlyphMask(r, &color, cached, bx0, by0, bx1, by1, linear);
       continue;
     }
     // no cached mask: compute mask for exact position in r->glyphBuf (corner values for summed text, then mask)
@@ -984,7 +1009,7 @@ static SWNVG_INLINE void swnvg__rasterizeGlyphsImpl(SWNVGthreadCtx* r, SWNVGcall
     qm.data = r->glyphBuf + ncorners;
     qm.spans = NULL;  // computing spans costs about as much as they save for a single use
     swnvg__glyphCoverage(call, v00, v11, fracx, fracy, qm.w, qm.h, (float*)r->glyphBuf, qm.data, sdf);
-    swnvg__blendGlyphMask(r, call, &qm, bx0, by0, bx1, by1, linear);
+    swnvg__blendGlyphMask(r, &color, &qm, bx0, by0, bx1, by1, linear);
   }
 }
 
@@ -1239,6 +1264,7 @@ static SWNVG_INLINE void swnvg__resolveXC(SWNVGthreadCtx* r, SWNVGcall* call, in
   SWNVGcontext* gl = r->context;
   int* lims = &r->lineLimits[2*(yb0 - r->y0)];
   rgba32_t c = call->innerCol;
+  SWNVGsrc src = swnvg__srcColor(COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
   for(iy = yb0; iy <= yb1; ++iy) {
     float cover = 0;
     int icover = 0;
@@ -1256,9 +1282,9 @@ static SWNVG_INLINE void swnvg__resolveXC(SWNVGthreadCtx* r, SWNVGcall* call, in
         sl[i] = icover;
       else if(icover > 0) {
         if(mode == SWNVG_RESOLVE_OPAQUE)
-          swnvg__blendOpaque(&dst[4*i], icover, c, linear);
+          swnvg__blendOpaque(&dst[4*i], icover, c, &src, linear);
         else
-          swnvg__blend(&dst[4*i], icover, COLOR0(c), COLOR1(c), COLOR2(c), COLOR3(c), linear);
+          swnvg__blend(&dst[4*i], icover, &src, linear);
       }
     }
     if(mode == SWNVG_RESOLVE_SCANLINE)
