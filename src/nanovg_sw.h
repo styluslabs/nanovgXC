@@ -136,10 +136,18 @@ typedef struct SWNVGthreadCtx {
 
   unsigned char* scanline;
   int cscanline;
-  float* textCorners;  // summed text: summed-area values at pixel corners for previous and current row
 
   int* lineLimits;
+
+  unsigned char* glyphBuf;  // atlas text: see swnvg__rasterizeGlyphsImpl
+  int cglyphBuf;
 } SWNVGthreadCtx;
+
+// coverage mask of atlas text quad: pixel (x, y) of framebuffer is data[0]
+typedef struct SWNVGquadMask {
+  unsigned char* data;
+  int x, y, w, h;
+} SWNVGquadMask;
 
 struct SWNVGcontext {
   unsigned char* bitmap;
@@ -747,10 +755,8 @@ static SWNVG_INLINE unsigned char texFetch(SWNVGtexture* tex, int x, int y)
   return data[x + y*tex->width];
 }
 
-static SWNVG_INLINE float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy)  //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
+static SWNVG_INLINE float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy)
 {
-  //int ij00x = swnvg__clampi((int)ijx, ijminx, ijmaxx), ij00y = swnvg__clampi((int)ijy, ijminy, ijmaxy);
-  //int ij11x = swnvg__clampi((int)ijx + 1, ijminx, ijmaxx), ij11y = swnvg__clampi((int)ijy + 1, ijminy, ijmaxy);
   int ij00x = (int)ijx, ij00y = (int)ijy, ij11x = (int)ijx + 1, ij11y = (int)ijy + 1;
   float t00 = texFetch(tex, ij00x, ij00y);
   float t10 = texFetch(tex, ij11x, ij00y);
@@ -804,60 +810,61 @@ static SWNVG_INLINE float superSDF(SWNVGtexture* tex, float s, float dr, float i
   return 0.25f*(sdfCov(d11, s, dr) + sdfCov(d10, s, dr) + sdfCov(d01, s, dr) + sdfCov(d00, s, dr));
 }
 
-// atlas text quad; always inlined w/ constant sdf and linear (see swnvg__rasterizeQuad)
-static SWNVG_INLINE void swnvg__rasterizeQuadImpl(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* v00, NVGvertex* v11,
-    const int sdf, const int linear)
+// atlas text: each glyph quad is drawn by computing an 8-bit coverage mask (from the summed or SDF atlas) and blending
+//  it
+
+// size of coverage mask for atlas quad (v00, v11) w/ origin x0 = ix + fracx, y0 = iy + fracy: pixels from ix to
+//  ceil(x1) inclusive; returns 0 if quad can't be drawn
+static int swnvg__glyphMaskSize(SWNVGcall* call, NVGvertex* v00, NVGvertex* v11, float fracx, float fracy,
+    int* w, int* h)
 {
-  SWNVGcontext* gl = r->context;
+  SWNVGtexture* tex = call->tex;
+  if(!tex || v11->x0 <= v00->x0 || v11->y0 <= v00->y0) return 0;  // mirrored quads not supported
+  *w = (int)ceilf(fracx + (v11->x0 - v00->x0)) + 1;
+  *h = (int)ceilf(fracy + (v11->y0 - v00->y0)) + 1;
+  // glyphs w/o bitmap (e.g. space) have negative texcoords; SDF lerp reads 1 texel beyond quad
+  return v00->x1 >= 0 && v00->y1 >= 0 && tex->width*v11->x1 + 1 < tex->width && tex->height*v11->y1 + 1 < tex->height;
+}
+
+// grow buffer to at least n bytes; returns 0 on failure
+static int swnvg__growBuf(void** buf, int* cap, int n)
+{
+  if(n > *cap) {
+    void* p = realloc(*buf, n);
+    if(!p) return 0;
+    *buf = p;
+    *cap = n;
+  }
+  return 1;
+}
+
+// coverage mask (w x h, from swnvg__glyphMaskSize) of atlas quad (v00, v11) w/ origin's fractional part (fracx, fracy);
+//  corners: 2*(w + 1) floats (summed text); always inlined w/ constant sdf
+static SWNVG_INLINE void swnvg__glyphCoverageImpl(SWNVGcall* call, NVGvertex* v00, NVGvertex* v11, float fracx,
+    float fracy, int w, int h, float* corners, unsigned char* out, const int sdf)
+{
   int x, y;
-  float s00 = call->tex->width * v00->x1;
-  float t00 = call->tex->height * v00->y1;
+  SWNVGtexture* tex = call->tex;
   float ds = call->paintMat[0]/2;
   float dt = call->paintMat[3]/2;
-  float sdfoffset = 0, invsdfscale = 0;  // init to suppress warning
-  float invarea = 1/(255.0f*4.0f*ds*dt);  // summed text: 1/(box area * 255)
+  float s00 = tex->width * v00->x1, t00 = tex->height * v00->y1;
+  float s11 = tex->width * v11->x1, t11 = tex->height * v11->y1;
+  // center of mask pixel (0,0) in atlas coords; not sure why we need ds/2 shift to get correct pos
+  float s0 = s00 - 2*ds*(fracx - 0.25f);
+  float t = t00 - 2*dt*(fracy - 0.25f);
   if(sdf) {
-    sdfoffset = call->radius + 0.5f;
-    invsdfscale = 1/(0.5f * 32.0f*call->paintMat[0]);  // 0.5 - we're sampling 4 0.5x0.5 subpixels
-  }
-
-  int cr = COLOR0(call->innerCol);
-  int cg = COLOR1(call->innerCol);
-  int cb = COLOR2(call->innerCol);
-  int ca = COLOR3(call->innerCol);
-
-  int extentx = (int)call->extent[0], extenty = (int)call->extent[1];
-  // use texcoord center to figure out which atlas rect we are reading from
-  //int ijminx = ((int)(0.5f*(v00->x1 + v11->x1)*tex->width/extentx + 0.5f))*extentx;
-  //int ijminy = ((int)(0.5f*(v00->y1 + v11->y1)*tex->height/extenty + 0.5f))*extenty;
-  int ijminx = ((int)(s00/extentx + 0.5f))*extentx, ijminy = ((int)(t00/extenty + 0.5f))*extenty;
-  int ijmaxx = ijminx + extentx - 1, ijmaxy = ijminy + extenty - 1;
-  if(ijminx < 0 || ijminy < 0) return;  // something went wrong
-
-  int xmin = swnvg__maxi(swnvg__maxi(call->bounds[0], r->x0), (int)v00->x0);
-  int ymin = swnvg__maxi(swnvg__maxi(call->bounds[1], r->y0), (int)v00->y0);
-  int xmax = swnvg__mini(swnvg__mini(call->bounds[2], r->x1), (int)(ceilf(v11->x0)));
-  int ymax = swnvg__mini(swnvg__mini(call->bounds[3], r->y1), (int)(ceilf(v11->y0)));
-  if(ymin > ymax || xmin > xmax) return;
-  float s0 = s00 - 2*ds*(v00->x0 - xmin - 0.25f);  // not sure why we need ds/2 shift to get correct pos
-  float t = t00 - 2*dt*(v00->y0 - ymin - 0.25f);
-  if(sdf) {
-    SWNVGsdfRect q = {s00, t00, call->tex->width * v11->x1, call->tex->height * v11->y1};
-    // SDF lerp reads 1 texel beyond quad
-    if(q.x1 + 1 >= call->tex->width || q.y1 + 1 >= call->tex->height) return;
-    for(y = ymin; y <= ymax; ++y) {
-      unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
+    SWNVGsdfRect q = {s00, t00, s11, t11};
+    float sdfoffset = call->radius + 0.5f;
+    float invsdfscale = 1/(0.5f * 32.0f*call->paintMat[0]);  // 0.5 - we're sampling 4 0.5x0.5 subpixels
+    for(y = 0; y < h; ++y) {
       float s = s0;
       int rowin = t - dt/2 >= q.y0 && t + dt/2 <= q.y1;
-      for(x = xmin; x <= xmax; ++x) {
+      for(x = 0; x < w; ++x) {
         float cover = rowin && s - ds/2 >= q.x0 && s + ds/2 <= q.x1 ?
-            superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 0) :
-            superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 1);
-        int icover = (int)(255.0f*cover + 0.5f);
-        if(icover > 0)
-          swnvg__blend8888Inl(dst, icover, cr, cg, cb, ca, linear);
+            superSDF(tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 0) :
+            superSDF(tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 1);
+        *out++ = (unsigned char)(255.0f*cover + 0.5f);
         s += 2*ds;
-        dst += 4;
       }
       t += 2*dt;
     }
@@ -868,25 +875,25 @@ static SWNVG_INLINE void swnvg__rasterizeQuadImpl(SWNVGthreadCtx* r, SWNVGcall* 
     //  by up to 4 pixels: keep samples for the top edge of the current row (= bottom edge of previous row) in one
     //  buffer, so each pixel needs only one new (bilinear) sample.  Samples are clamped to the glyph's atlas cell
     //  instead of adding a border around each glyph because dx,dy could be large at small font sizes
-    int n = xmax - xmin + 1, k;
-    float* top = r->textCorners;
-    float* bot = top + (n + 1);
+    float invarea = 1/(255.0f*4.0f*ds*dt);  // 1/(box area * 255)
+    // atlas cell of glyph (summed atlas is a grid); use texcoord of origin to figure out which cell we are reading
+    int extentx = (int)call->extent[0], extenty = (int)call->extent[1];
+    int ijminx = ((int)(s00/extentx + 0.5f))*extentx, ijminy = ((int)(t00/extenty + 0.5f))*extenty;
+    int ijmaxx = ijminx + extentx - 1, ijmaxy = ijminy + extenty - 1;
+    float* top = corners;
+    float* bot = top + (w + 1);
     float sx = s0 - ds;
-    for(k = 0; k <= n; ++k, sx += 2*ds)
-      top[k] = texFetchF32Lerp(call->tex, sx, t - dt, ijminx, ijminy, ijmaxx, ijmaxy);
-    for(y = ymin; y <= ymax; ++y) {
-      unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
+    for(x = 0; x <= w; ++x, sx += 2*ds)
+      top[x] = texFetchF32Lerp(tex, sx, t - dt, ijminx, ijminy, ijmaxx, ijmaxy);
+    for(y = 0; y < h; ++y) {
       float ty = t + dt;
       sx = s0 - ds;
-      bot[0] = texFetchF32Lerp(call->tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
-      for(k = 0; k < n; ++k) {
+      bot[0] = texFetchF32Lerp(tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
+      for(x = 0; x < w; ++x) {
         sx += 2*ds;
-        bot[k+1] = texFetchF32Lerp(call->tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
-        float cover = swnvg__clampf((bot[k+1] - bot[k] - top[k+1] + top[k])*invarea, 0.0f, 1.0f);
-        int icover = (int)(255.0f*cover + 0.5f);
-        if(icover > 0)
-          swnvg__blend8888Inl(dst, icover, cr, cg, cb, ca, linear);
-        dst += 4;
+        bot[x+1] = texFetchF32Lerp(tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
+        float cover = swnvg__clampf((bot[x+1] - bot[x] - top[x+1] + top[x])*invarea, 0.0f, 1.0f);
+        *out++ = (unsigned char)(255.0f*cover + 0.5f);
       }
       float* tmp = top; top = bot; bot = tmp;
       t += 2*dt;
@@ -894,16 +901,71 @@ static SWNVG_INLINE void swnvg__rasterizeQuadImpl(SWNVGthreadCtx* r, SWNVGcall* 
   }
 }
 
-// specialized copies of the per-pixel loop for SDF/summed text and linear/sRGB blending; not inlined into
-//  swnvg__rasterize (see swnvg__fillXC)
-static SWNVG_NOINLINE void swnvg__rasterizeQuad(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* v00, NVGvertex* v11)
+static SWNVG_NOINLINE void swnvg__glyphCoverage(SWNVGcall* call, NVGvertex* v00, NVGvertex* v11, float fracx,
+    float fracy, int w, int h, float* corners, unsigned char* out, int sdf)
 {
-  int sdf = (r->context->flags & NVG_SDF_TEXT) ? 1 : 0;
-  int linear = (call->flags & NVG_SRGB) ? 1 : 0;
   if(sdf)
-    linear ? swnvg__rasterizeQuadImpl(r, call, v00, v11, 1, 1) : swnvg__rasterizeQuadImpl(r, call, v00, v11, 1, 0);
+    swnvg__glyphCoverageImpl(call, v00, v11, fracx, fracy, w, h, corners, out, 1);
   else
-    linear ? swnvg__rasterizeQuadImpl(r, call, v00, v11, 0, 1) : swnvg__rasterizeQuadImpl(r, call, v00, v11, 0, 0);
+    swnvg__glyphCoverageImpl(call, v00, v11, fracx, fracy, w, h, corners, out, 0);
+}
+
+// blend coverage mask into framebuffer (clipped to call bounds and thread's tile); always inlined w/ constant linear
+static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, SWNVGcall* call, const SWNVGquadMask* qm,
+    int bx0, int by0, int bx1, int by1, const int linear)
+{
+  SWNVGcontext* gl = r->context;
+  int x, y;
+  int cr = COLOR0(call->innerCol);
+  int cg = COLOR1(call->innerCol);
+  int cb = COLOR2(call->innerCol);
+  int ca = COLOR3(call->innerCol);
+  int xmin = swnvg__maxi(bx0, qm->x), xmax = swnvg__mini(bx1, qm->x + qm->w - 1);
+  int ymin = swnvg__maxi(by0, qm->y), ymax = swnvg__mini(by1, qm->y + qm->h - 1);
+  for(y = ymin; y <= ymax; ++y) {
+    unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
+    const unsigned char* src = qm->data + (y - qm->y)*qm->w + (xmin - qm->x);
+    for(x = xmin; x <= xmax; ++x, ++src, dst += 4) {
+      if(*src)
+        swnvg__blend8888Inl(dst, *src, cr, cg, cb, ca, linear);
+    }
+  }
+}
+
+// draw atlas text call; always inlined w/ constant linear
+static SWNVG_INLINE void swnvg__rasterizeGlyphsImpl(SWNVGthreadCtx* r, SWNVGcall* call, const int linear)
+{
+  SWNVGcontext* gl = r->context;
+  int i, nquads = call->triangleCount/2;
+  int sdf = (gl->flags & NVG_SDF_TEXT) ? 1 : 0;
+  NVGvertex* verts = &gl->verts[call->triangleOffset];
+  int bx0 = swnvg__maxi(call->bounds[0], r->x0), by0 = swnvg__maxi(call->bounds[1], r->y0);
+  int bx1 = swnvg__mini(call->bounds[2], r->x1), by1 = swnvg__mini(call->bounds[3], r->y1);
+  for(i = 0; i < nquads; ++i) {
+    NVGvertex* v00 = &verts[2*i];
+    NVGvertex* v11 = &verts[2*i+1];
+    SWNVGquadMask qm;
+    // compute mask in r->glyphBuf (corner values for summed text, then mask)
+    float fx0 = floorf(v00->x0), fy0 = floorf(v00->y0);
+    float fracx = v00->x0 - fx0, fracy = v00->y0 - fy0;
+    qm.x = (int)fx0;  qm.y = (int)fy0;
+    if(!swnvg__glyphMaskSize(call, v00, v11, fracx, fracy, &qm.w, &qm.h)) continue;
+    if(qm.x > bx1 || qm.y > by1 || qm.x + qm.w - 1 < bx0 || qm.y + qm.h - 1 < by0) continue;
+    int ncorners = 2*(qm.w + 1)*sizeof(float);
+    if(!swnvg__growBuf((void**)&r->glyphBuf, &r->cglyphBuf, ncorners + qm.w*qm.h)) continue;
+    qm.data = r->glyphBuf + ncorners;
+    swnvg__glyphCoverage(call, v00, v11, fracx, fracy, qm.w, qm.h, (float*)r->glyphBuf, qm.data, sdf);
+    swnvg__blendGlyphMask(r, call, &qm, bx0, by0, bx1, by1, linear);
+  }
+}
+
+// not inlined into swnvg__rasterize (see swnvg__fillXC)
+static SWNVG_NOINLINE void swnvg__rasterizeGlyphs(SWNVGthreadCtx* r, SWNVGcall* call)
+{
+  if(call->flags & NVG_SRGB)
+    swnvg__rasterizeGlyphsImpl(r, call, 1);
+  else
+    swnvg__rasterizeGlyphsImpl(r, call, 0);
 }
 
 static SWNVGtexture* swnvg__allocTexture(SWNVGcontext* gl)
@@ -1431,7 +1493,7 @@ static void swnvg__sortEdges(void* arg)
 
 static void swnvg__rasterize(void* arg)
 {
-  int i, j;
+  int i;
   SWNVGthreadCtx* r = (SWNVGthreadCtx*)arg;
   SWNVGcontext* gl = r->context;
   // setup - lineLimits array for XC rendering
@@ -1448,12 +1510,9 @@ static void swnvg__rasterize(void* arg)
   for (i = 0; i < gl->ncalls; i++) {
     SWNVGcall* call = &gl->calls[i];
     if(call->bounds[0] <= r->x1 && call->bounds[1] <= r->y1 && call->bounds[2] >= r->x0 && call->bounds[3] >= r->y0) {
-      if(call->type == SWNVG_PAINT_ATLAS) {
-        NVGvertex* verts = &gl->verts[call->triangleOffset];
-        for(j = 0; j < call->triangleCount; j += 2) {
-          swnvg__rasterizeQuad(r, call, &verts[j], &verts[j+1]);
-        }
-      } else {
+      if(call->type == SWNVG_PAINT_ATLAS)
+        swnvg__rasterizeGlyphs(r, call);
+      else {
         if(call->flags & NVG_PATH_XC)
           swnvg__rasterizeXC(r, call);
         else {
@@ -1671,7 +1730,6 @@ static void swnvg__renderTriangles(void* uptr, NVGpaint* paint, NVGcompositeOper
 
   swnvg__convertPaint(gl, call, paint, scissor, 0);
   call->type = SWNVG_PAINT_ATLAS;
-  return;
 }
 
 static void swnvg__renderDelete(void* uptr)
@@ -1689,8 +1747,8 @@ static void swnvg__renderDelete(void* uptr)
       p = next;
     }
     free(gl->threads[ii].scanline);
-    free(gl->threads[ii].textCorners);
     free(gl->threads[ii].lineLimits);
+    free(gl->threads[ii].glyphBuf);
   }
   for (ii = 0; ii < gl->ntextures; ++ii) {
     if (gl->textures[ii].id != 0 && (gl->textures[ii].flags & NVG_IMAGE_NOCOPY) == 0)
@@ -1792,8 +1850,6 @@ void nvgswSetFramebuffer(NVGcontext* vg, void* dest, int w, int h, int rshift, i
         r->scanline = (unsigned char*)realloc(r->scanline, r->cscanline);
         if (r->scanline == NULL) return;
         memset(r->scanline, 0, r->cscanline);
-        r->textCorners = (float*)realloc(r->textCorners, 2*(r->cscanline + 1)*sizeof(float));
-        if (r->textCorners == NULL) return;
       }
       // reset lineLimits whenever covtex is reset (whenever FB dimensions change)
       if(r->lineLimits && !gl->covtex) {
