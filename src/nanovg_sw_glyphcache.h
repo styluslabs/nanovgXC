@@ -30,8 +30,7 @@
 typedef struct SWNVGglyphMask {
   float s00, t00;  // key: atlas texel coords of glyph quad origin
   int fx, fy;  // key: quantized subpixel offset of quad origin
-  int w, h;
-  unsigned char* data;  // NULL for empty hash table slot
+  SWNVGquadMask m;  // position (x, y) not used; data NULL for empty hash table slot
 } SWNVGglyphMask;
 
 typedef struct SWNVGglyphBlock {
@@ -134,7 +133,7 @@ static SWNVGglyphMask* swnvg__findGlyph(SWNVGstrike* st, float s00, float t00, i
 {
   unsigned int mask = st->cmasks - 1, i = swnvg__hashGlyph(s00, t00, fx, fy) & mask;
   SWNVGglyphMask* m = &st->masks[i];
-  while(m->data && !(m->s00 == s00 && m->t00 == t00 && m->fx == fx && m->fy == fy)) {
+  while(m->m.data && !(m->s00 == s00 && m->t00 == t00 && m->fx == fx && m->fy == fy)) {
     i = (i + 1) & mask;
     m = &st->masks[i];
   }
@@ -150,7 +149,7 @@ static int swnvg__growStrike(SWNVGglyphCache* gc, SWNVGstrike* st)
   st->cmasks = ncmasks;
   for(i = 0; i < old.cmasks; ++i) {
     SWNVGglyphMask* m = &old.masks[i];
-    if(m->data)
+    if(m->m.data)
       *swnvg__findGlyph(st, m->s00, m->t00, m->fx, m->fy) = *m;
   }
   free(old.masks);
@@ -201,16 +200,31 @@ static void swnvg__getGlyphMask(SWNVGglyphCache* gc, SWNVGcall* call, SWNVGstrik
   if(!swnvg__glyphMaskSize(call, v00, v11, fracx + 0.01f, fracy + 0.01f, &w, &h)) return;
   if(2*(st->nmasks + 1) > st->cmasks && !swnvg__growStrike(gc, st)) return;
   m = swnvg__findGlyph(st, s00, t00, qx, qy);
-  if(!m->data) {
-    unsigned char* data;
+  if(!m->m.data) {
+    int y;
+    unsigned char* buf;
     if(!sdf && !swnvg__growBuf((void**)&gc->corners, &gc->ccorners, 2*(w + 1)*sizeof(float))) return;
-    data = swnvg__strikeAlloc(gc, st, w*h);
-    if(!data) return;
-    swnvg__glyphCoverage(call, v00, v11, fracx, fracy, w, h, gc->corners, data, sdf);
-    m->s00 = s00;  m->t00 = t00;  m->fx = qx;  m->fy = qy;  m->w = w;  m->h = h;  m->data = data;
+    // spans (2 x uint16 per row), then mask; size kept even so spans stay aligned
+    buf = swnvg__strikeAlloc(gc, st, 4*h + ((w*h + 1) & ~1));
+    if(!buf) return;
+    m->m.spans = (unsigned short*)buf;
+    m->m.data = buf + 4*h;
+    m->m.w = w;  m->m.h = h;
+    swnvg__glyphCoverage(call, v00, v11, fracx, fracy, w, h, gc->corners, m->m.data, sdf);
+    // first and last non-zero pixel of each row, so blending can skip empty pixels (~45% of mask) quickly
+    for(y = 0; y < h; ++y) {
+      const unsigned char* row = m->m.data + y*w;
+      int first = 0, last = w - 1;
+      while(first < w && !row[first]) ++first;
+      while(last > first && !row[last]) --last;
+      m->m.spans[2*y] = first;
+      m->m.spans[2*y+1] = last;  // first == w, last == w - 1 for empty row
+    }
+    m->s00 = s00;  m->t00 = t00;  m->fx = qx;  m->fy = qy;
     ++st->nmasks;
   }
-  qm->data = m->data;  qm->x = ix;  qm->y = iy;  qm->w = m->w;  qm->h = m->h;
+  *qm = m->m;
+  qm->x = ix;  qm->y = iy;
 }
 
 // hooks called by nanovg_sw

@@ -143,9 +143,11 @@ typedef struct SWNVGthreadCtx {
   int cglyphBuf;
 } SWNVGthreadCtx;
 
-// coverage mask of atlas text quad: pixel (x, y) of framebuffer is data[0]
+// coverage mask of atlas text quad: pixel (x, y) of framebuffer is data[0]; spans (optional): first and last non-zero
+//  column of each row (first > last for empty row), so blending can skip empty pixels
 typedef struct SWNVGquadMask {
   unsigned char* data;
+  unsigned short* spans;
   int x, y, w, h;
 } SWNVGquadMask;
 
@@ -934,9 +936,11 @@ static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, SWNVGcall* cal
   int xmin = swnvg__maxi(bx0, qm->x), xmax = swnvg__mini(bx1, qm->x + qm->w - 1);
   int ymin = swnvg__maxi(by0, qm->y), ymax = swnvg__mini(by1, qm->y + qm->h - 1);
   for(y = ymin; y <= ymax; ++y) {
-    unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
-    const unsigned char* src = qm->data + (y - qm->y)*qm->w + (xmin - qm->x);
-    for(x = xmin; x <= xmax; ++x, ++src, dst += 4) {
+    const unsigned short* span = qm->spans ? &qm->spans[2*(y - qm->y)] : NULL;
+    int x0 = span ? swnvg__maxi(xmin, qm->x + span[0]) : xmin, x1 = span ? swnvg__mini(xmax, qm->x + span[1]) : xmax;
+    unsigned char* dst = &gl->bitmap[y*gl->stride + x0*4];
+    const unsigned char* src = qm->data + (y - qm->y)*qm->w + (x0 - qm->x);
+    for(x = x0; x <= x1; ++x, ++src, dst += 4) {
       if(*src)
         swnvg__blend8888Inl(dst, *src, cr, cg, cb, ca, linear);
     }
@@ -970,6 +974,7 @@ static SWNVG_INLINE void swnvg__rasterizeGlyphsImpl(SWNVGthreadCtx* r, SWNVGcall
     int ncorners = 2*(qm.w + 1)*sizeof(float);
     if(!swnvg__growBuf((void**)&r->glyphBuf, &r->cglyphBuf, ncorners + qm.w*qm.h)) continue;
     qm.data = r->glyphBuf + ncorners;
+    qm.spans = NULL;  // computing spans costs about as much as they save for a single use
     swnvg__glyphCoverage(call, v00, v11, fracx, fracy, qm.w, qm.h, (float*)r->glyphBuf, qm.data, sdf);
     swnvg__blendGlyphMask(r, call, &qm, bx0, by0, bx1, by1, linear);
   }
