@@ -499,6 +499,19 @@ static SWNVG_NOINLINE void swnvg__blend8888(unsigned char* dst, int cover, int r
   }
 }
 
+// optional SIMD row blending (nanovg_sw_simd.h): swnvg__blendRowSRGB(dst, cover, count, src) blends a row of pixels
+//  w/o sRGB-aware blending (same result as swnvg__blendSRGB for each pixel w/ cover > 0); used for solid color fills
+//  and atlas text if SWNVG__SIMD_ROWS
+#ifdef NVGSW_SIMD
+#include "nanovg_sw_simd.h"
+#endif
+#ifdef SWNVG_SIMD_ROWS
+#define SWNVG__SIMD_ROWS 1
+#else
+#define SWNVG__SIMD_ROWS 0
+#define swnvg__blendRowSRGB(dst, cover, count, src) ((void)0)
+#endif
+
 // assumes color is opaque; rgba = src in framebuffer format
 static SWNVG_INLINE void swnvg__blendOpaque(unsigned char* dst, int cover, rgba32_t rgba, const SWNVGsrc* src,
     int linear)
@@ -971,6 +984,11 @@ static SWNVG_INLINE void swnvg__blendGlyphMask(SWNVGthreadCtx* r, const SWNVGsrc
     int x0 = span ? swnvg__maxi(xmin, qm->x + span[0]) : xmin, x1 = span ? swnvg__mini(xmax, qm->x + span[1]) : xmax;
     unsigned char* dst = &gl->bitmap[y*gl->stride + x0*4];
     const unsigned char* src = qm->data + (y - qm->y)*qm->w + (x0 - qm->x);
+    if(SWNVG__SIMD_ROWS && !linear) {
+      if(x1 >= x0)
+        swnvg__blendRowSRGB(dst, src, x1 - x0 + 1, color);
+      continue;
+    }
     for(x = x0; x <= x1; ++x, ++src, dst += 4) {
       if(*src)
         swnvg__blend8888Inl(dst, *src, color, linear);
@@ -1278,7 +1296,8 @@ static SWNVG_INLINE void swnvg__resolveXC(SWNVGthreadCtx* r, SWNVGcall* call, in
         icover = swnvg__coverToInt(cover, evenodd);
         dcover[i] = 0;
       }
-      if(mode == SWNVG_RESOLVE_SCANLINE)
+      // non-sRGB-aware solid color w/ SIMD: write row's coverage to scanline, then blend whole row
+      if(mode == SWNVG_RESOLVE_SCANLINE || (SWNVG__SIMD_ROWS && !linear))
         sl[i] = icover;
       else if(icover > 0) {
         if(mode == SWNVG_RESOLVE_OPAQUE)
@@ -1289,6 +1308,8 @@ static SWNVG_INLINE void swnvg__resolveXC(SWNVGthreadCtx* r, SWNVGcall* call, in
     }
     if(mode == SWNVG_RESOLVE_SCANLINE)
       swnvg__scanlineSolid(dst, count, sl, lims[0], iy, call);
+    else if(SWNVG__SIMD_ROWS && !linear)
+      swnvg__blendRowSRGB(dst, sl, count, &src);
     lims[0] = gl->width; lims[1] = 0;  // reset limits for this scanline
     lims += 2;
   }
