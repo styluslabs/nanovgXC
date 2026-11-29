@@ -136,6 +136,7 @@ typedef struct SWNVGthreadCtx {
 
   unsigned char* scanline;
   int cscanline;
+  float* textCorners;  // summed text: summed-area values at pixel corners for previous and current row
 
   int* lineLimits;
 } SWNVGthreadCtx;
@@ -437,7 +438,9 @@ static SWNVG_INLINE void swnvg__blend(unsigned char* dst, int cover, int cr, int
   linear ? swnvg__blendLinear(dst, cover, cr, cg, cb, ca) : swnvg__blendSRGB(dst, cover, cr, cg, cb, ca);
 }
 
-static void swnvg__blend8888(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+// force-inlined version for loops specialized on linear (text); swnvg__blend8888 (not inlined) for other callers:
+//  w/ inlining forced, or GCC partially inlining it, image and gradient fills (swnvg__scanlineSolid) were 3-5% slower
+static SWNVG_INLINE void swnvg__blend8888Inl(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
 {
   if(cover == 255 && ca == 255) {
     dst[0] = (unsigned char)cr;
@@ -447,6 +450,11 @@ static void swnvg__blend8888(unsigned char* dst, int cover, int cr, int cg, int 
   }
   else
     swnvg__blend(dst, cover, cr, cg, cb, ca, linear);
+}
+
+static SWNVG_NOINLINE void swnvg__blend8888(unsigned char* dst, int cover, int cr, int cg, int cb, int ca, int linear)
+{
+  swnvg__blend8888Inl(dst, cover, cr, cg, cb, ca, linear);
 }
 
 // assumes color is opaque
@@ -712,13 +720,13 @@ static void swnvg__rasterizeSortedEdges(SWNVGthreadCtx* r, SWNVGcall* call)
   }
 }
 
-static float texFetchF32(SWNVGtexture* tex, int x, int y)
+static SWNVG_INLINE float texFetchF32(SWNVGtexture* tex, int x, int y)
 {
   float* data = (float*)tex->data;
   return data[x + y*tex->width];
 }
 
-static float texFetchF32Lerp(SWNVGtexture* tex, float ijx, float ijy, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
+static SWNVG_INLINE float texFetchF32Lerp(SWNVGtexture* tex, float ijx, float ijy, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
 {
   int ij00x = swnvg__clampi((int)ijx, ijminx, ijmaxx), ij00y = swnvg__clampi((int)ijy, ijminy, ijmaxy);
   int ij11x = swnvg__clampi((int)ijx + 1, ijminx, ijmaxx), ij11y = swnvg__clampi((int)ijy + 1, ijminy, ijmaxy);
@@ -733,27 +741,13 @@ static float texFetchF32Lerp(SWNVGtexture* tex, float ijx, float ijy, int ijminx
   return t0 + fy*(t1 - t0);
 }
 
-// recall that we do clamping instead of just adding a border around each glyph because dx,dy could be large
-//  at small font sizes
-static float summedTextCov(SWNVGtexture* tex, float ijx, float ijy, float dx, float dy, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
-{
-  // for some reason, we need to shift by an extra (-0.5, -0.5) for summed case (here or in fons__getQuad)
-  //ijx -= 0.499999f;  ijy -= 0.499999f;
-  float s11 = texFetchF32Lerp(tex, ijx + dx, ijy + dy, ijminx, ijminy, ijmaxx, ijmaxy);
-  float s01 = texFetchF32Lerp(tex, ijx - dx, ijy + dy, ijminx, ijminy, ijmaxx, ijmaxy);
-  float s10 = texFetchF32Lerp(tex, ijx + dx, ijy - dy, ijminx, ijminy, ijmaxx, ijmaxy);
-  float s00 = texFetchF32Lerp(tex, ijx - dx, ijy - dy, ijminx, ijminy, ijmaxx, ijmaxy);
-  float cov = (s11 - s01 - s10 + s00)/(255.0f*4.0f*dx*dy);
-  return swnvg__clampf(cov, 0.0f, 1.0f);
-}
-
-static unsigned char texFetch(SWNVGtexture* tex, int x, int y)
+static SWNVG_INLINE unsigned char texFetch(SWNVGtexture* tex, int x, int y)
 {
   unsigned char* data = (unsigned char*)tex->data;
   return data[x + y*tex->width];
 }
 
-static float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy)  //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
+static SWNVG_INLINE float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy)  //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
 {
   //int ij00x = swnvg__clampi((int)ijx, ijminx, ijmaxx), ij00y = swnvg__clampi((int)ijy, ijminy, ijmaxy);
   //int ij11x = swnvg__clampi((int)ijx + 1, ijminx, ijmaxx), ij11y = swnvg__clampi((int)ijy + 1, ijminy, ijmaxy);
@@ -769,12 +763,12 @@ static float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy)  //, int ijmi
 }
 
 // Super-sampled SDF text - nvgFontBlur can be used to make thicker or thinner
-static float sdfCov(float D, float invsdfscale, float sdfoffset)
+static SWNVG_INLINE float sdfCov(float D, float invsdfscale, float sdfoffset)
 {
   return D > 0.0f ? swnvg__clampf((D - 255.0f*0.5f)*invsdfscale + sdfoffset, 0.0f, 1.0f) : 0.0f;
 }
 
-static float superSDF(SWNVGtexture* tex, float s, float dr, float ijx, float ijy, float dx, float dy) //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
+static SWNVG_INLINE float superSDF(SWNVGtexture* tex, float s, float dr, float ijx, float ijy, float dx, float dy) //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
 {
   // check distance from center of nearest pixel and exit early if large enough
   // doesn't help at all for very small font sizes, but >50% for larger sizes
@@ -794,7 +788,9 @@ static float superSDF(SWNVGtexture* tex, float s, float dr, float ijx, float ijy
   return 0.25f*(sdfCov(d11, s, dr) + sdfCov(d10, s, dr) + sdfCov(d01, s, dr) + sdfCov(d00, s, dr));
 }
 
-static void swnvg__rasterizeQuad(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* v00, NVGvertex* v11)
+// atlas text quad; always inlined w/ constant sdf and linear (see swnvg__rasterizeQuad)
+static SWNVG_INLINE void swnvg__rasterizeQuadImpl(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* v00, NVGvertex* v11,
+    const int sdf, const int linear)
 {
   SWNVGcontext* gl = r->context;
   int x, y;
@@ -803,12 +799,12 @@ static void swnvg__rasterizeQuad(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* 
   float ds = call->paintMat[0]/2;
   float dt = call->paintMat[3]/2;
   float sdfoffset = 0, invsdfscale = 0;  // init to suppress warning
-  if(gl->flags & NVG_SDF_TEXT) {
+  float invarea = 1/(255.0f*4.0f*ds*dt);  // summed text: 1/(box area * 255)
+  if(sdf) {
     sdfoffset = call->radius + 0.5f;
     invsdfscale = 1/(0.5f * 32.0f*call->paintMat[0]);  // 0.5 - we're sampling 4 0.5x0.5 subpixels
   }
 
-  int linear = call->flags & NVG_SRGB;
   int cr = COLOR0(call->innerCol);
   int cg = COLOR1(call->innerCol);
   int cb = COLOR2(call->innerCol);
@@ -829,21 +825,63 @@ static void swnvg__rasterizeQuad(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* 
   if(ymin > ymax || xmin > xmax) return;
   float s0 = s00 - 2*ds*(v00->x0 - xmin - 0.25f);  // not sure why we need ds/2 shift to get correct pos
   float t = t00 - 2*dt*(v00->y0 - ymin - 0.25f);
-  float cover;
-  for(y = ymin; y <= ymax; ++y) {
-    unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
-    float s = s0;
-    for(x = xmin; x <= xmax; ++x) {
-      if(gl->flags & NVG_SDF_TEXT)
-        cover = superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2);
-      else
-        cover = summedTextCov(call->tex, s, t, ds, dt, ijminx, ijminy, ijmaxx, ijmaxy);
-      swnvg__blend8888(dst, (int)(255.0f*cover + 0.5f), cr, cg, cb, ca, linear);
-      s += 2*ds;
-      dst += 4;
+  if(sdf) {
+    for(y = ymin; y <= ymax; ++y) {
+      unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
+      float s = s0;
+      for(x = xmin; x <= xmax; ++x) {
+        float cover = superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2);
+        int icover = (int)(255.0f*cover + 0.5f);
+        if(icover > 0)
+          swnvg__blend8888Inl(dst, icover, cr, cg, cb, ca, linear);
+        s += 2*ds;
+        dst += 4;
+      }
+      t += 2*dt;
     }
-    t += 2*dt;
   }
+  else {
+    // summed-area table: coverage of pixel = box filter = S(right,bottom) - S(left,bottom) - S(right,top) + S(left,top);
+    //  pixel boxes tile exactly (pixel x spans s-ds to s+ds, next pixel starts at s+ds), so each corner sample is shared
+    //  by up to 4 pixels: keep samples for the top edge of the current row (= bottom edge of previous row) in one
+    //  buffer, so each pixel needs only one new (bilinear) sample.  Samples are clamped to the glyph's atlas cell
+    //  instead of adding a border around each glyph because dx,dy could be large at small font sizes
+    int n = xmax - xmin + 1, k;
+    float* top = r->textCorners;
+    float* bot = top + (n + 1);
+    float sx = s0 - ds;
+    for(k = 0; k <= n; ++k, sx += 2*ds)
+      top[k] = texFetchF32Lerp(call->tex, sx, t - dt, ijminx, ijminy, ijmaxx, ijmaxy);
+    for(y = ymin; y <= ymax; ++y) {
+      unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
+      float ty = t + dt;
+      sx = s0 - ds;
+      bot[0] = texFetchF32Lerp(call->tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
+      for(k = 0; k < n; ++k) {
+        sx += 2*ds;
+        bot[k+1] = texFetchF32Lerp(call->tex, sx, ty, ijminx, ijminy, ijmaxx, ijmaxy);
+        float cover = swnvg__clampf((bot[k+1] - bot[k] - top[k+1] + top[k])*invarea, 0.0f, 1.0f);
+        int icover = (int)(255.0f*cover + 0.5f);
+        if(icover > 0)
+          swnvg__blend8888Inl(dst, icover, cr, cg, cb, ca, linear);
+        dst += 4;
+      }
+      float* tmp = top; top = bot; bot = tmp;
+      t += 2*dt;
+    }
+  }
+}
+
+// specialized copies of the per-pixel loop for SDF/summed text and linear/sRGB blending; not inlined into
+//  swnvg__rasterize (see swnvg__fillXC)
+static SWNVG_NOINLINE void swnvg__rasterizeQuad(SWNVGthreadCtx* r, SWNVGcall* call, NVGvertex* v00, NVGvertex* v11)
+{
+  int sdf = (r->context->flags & NVG_SDF_TEXT) ? 1 : 0;
+  int linear = (call->flags & NVG_SRGB) ? 1 : 0;
+  if(sdf)
+    linear ? swnvg__rasterizeQuadImpl(r, call, v00, v11, 1, 1) : swnvg__rasterizeQuadImpl(r, call, v00, v11, 1, 0);
+  else
+    linear ? swnvg__rasterizeQuadImpl(r, call, v00, v11, 0, 1) : swnvg__rasterizeQuadImpl(r, call, v00, v11, 0, 0);
 }
 
 static SWNVGtexture* swnvg__allocTexture(SWNVGcontext* gl)
@@ -1627,6 +1665,7 @@ static void swnvg__renderDelete(void* uptr)
       p = next;
     }
     free(gl->threads[ii].scanline);
+    free(gl->threads[ii].textCorners);
     free(gl->threads[ii].lineLimits);
   }
   for (ii = 0; ii < gl->ntextures; ++ii) {
@@ -1729,6 +1768,8 @@ void nvgswSetFramebuffer(NVGcontext* vg, void* dest, int w, int h, int rshift, i
         r->scanline = (unsigned char*)realloc(r->scanline, r->cscanline);
         if (r->scanline == NULL) return;
         memset(r->scanline, 0, r->cscanline);
+        r->textCorners = (float*)realloc(r->textCorners, 2*(r->cscanline + 1)*sizeof(float));
+        if (r->textCorners == NULL) return;
       }
       // reset lineLimits whenever covtex is reset (whenever FB dimensions change)
       if(r->lineLimits && !gl->covtex) {
