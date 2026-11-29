@@ -770,13 +770,6 @@ static int glnvg__renderCreate(void* uptr)
 #endif
   gl->fragSize = sizeof(GLNVGfragUniforms) + align - sizeof(GLNVGfragUniforms) % align;
 
-  glGenTextures(1, &gl->texEdges);
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D_ARRAY, gl->texEdges);
-  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-
   gl->tilesize = tileflag > 0 ? 1 << (tileflag + 1) : 32;
 
   NVG_LOG("nvg2: GL vector texture renderer (%d x %d)\n", gl->tilesize, gl->tilesize);
@@ -1068,7 +1061,14 @@ static void glnvg__renderFlush(void* uptr)
   int layersize = TILE_TEX_WIDTH*TILE_TEX_WIDTH;
   int ntilelayers = gl->nedges/layersize + (gl->nedges % layersize != 0);
   glActiveTexture(GL_TEXTURE0 + 1);
+  // new edge texture for each flush (orphaning), so the upload doesn't have to wait for draws still in flight;
+  //  VMware SVGA3D driver (Mesa 26.1) corrupts rendering (paths missing or drawn w/ other paths' edges) if the
+  //  texture is respecified while in use, although GL requires implicit sync
+  glDeleteTextures(1, &gl->texEdges);
+  glGenTextures(1, &gl->texEdges);
   glBindTexture(GL_TEXTURE_2D_ARRAY, gl->texEdges);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, TILE_TEX_WIDTH, TILE_TEX_WIDTH, ntilelayers, 0, GL_RGBA, GL_FLOAT, gl->edges);
 
   glActiveTexture(GL_TEXTURE0);
