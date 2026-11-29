@@ -762,29 +762,45 @@ static SWNVG_INLINE float texFetchLerp(SWNVGtexture* tex, float ijx, float ijy) 
   return t0 + fy*(t1 - t0);
 }
 
+// SDF glyph quad's texel range, w/ distance field extended beyond it
+typedef struct SWNVGsdfRect { float x0, y0, x1, y1; } SWNVGsdfRect;
+
+// SDF value at (ijx, ijy): outside glyph's quad (samples for pixels at the quad's edges - 1 px can be many texels at
+//  small sizes - would otherwise reach the neighboring glyph in the atlas), extend the distance field by sampling the
+//  nearest point in the quad and subtracting the distance to it (32 units per texel, as in superSDF)
+static SWNVG_INLINE float sdfFetch(SWNVGtexture* tex, float ijx, float ijy, const SWNVGsdfRect* q, int nearest,
+    const int extend)
+{
+  if(!extend)  // sample known to be inside quad
+    return nearest ? texFetch(tex, (int)(ijx + 0.5f), (int)(ijy + 0.5f)) : texFetchLerp(tex, ijx, ijy);
+  float cx = swnvg__clampf(ijx, q->x0, q->x1), cy = swnvg__clampf(ijy, q->y0, q->y1);
+  float d = nearest ? texFetch(tex, (int)(cx + 0.5f), (int)(cy + 0.5f)) : texFetchLerp(tex, cx, cy);
+  if(cx != ijx || cy != ijy)
+    d -= 32.0f*sqrtf((ijx - cx)*(ijx - cx) + (ijy - cy)*(ijy - cy));
+  return d;
+}
+
 // Super-sampled SDF text - nvgFontBlur can be used to make thicker or thinner
 static SWNVG_INLINE float sdfCov(float D, float invsdfscale, float sdfoffset)
 {
   return D > 0.0f ? swnvg__clampf((D - 255.0f*0.5f)*invsdfscale + sdfoffset, 0.0f, 1.0f) : 0.0f;
 }
 
-static SWNVG_INLINE float superSDF(SWNVGtexture* tex, float s, float dr, float ijx, float ijy, float dx, float dy) //, int ijminx, int ijminy, int ijmaxx, int ijmaxy)
+// extend: 0 if all samples are inside glyph's quad (no clamping needed - clamping costs up to 25%)
+static SWNVG_INLINE float superSDF(SWNVGtexture* tex, float s, float dr, float ijx, float ijy, float dx, float dy,
+    const SWNVGsdfRect* q, const int extend)
 {
   // check distance from center of nearest pixel and exit early if large enough
   // doesn't help at all for very small font sizes, but >50% for larger sizes
-  float d = texFetch(tex, (int)(ijx + 0.5f), (int)(ijy + 0.5f));
+  float d = sdfFetch(tex, ijx, ijy, q, 1, extend);
   float sd = (d - 255.0f*0.5f)*s + (dr - 0.5f);  // note we're still using the half pixel scale here
   if(sd < -1.415f) return 0;  // sqrt(2) ... verified experimentally
   if(sd > 1.415f) return 1.0f;
 
-  // prevent out-of-bounds read; note that GL SDF renderer does not clamp to glyph cell bounds either
-  if(ijx - dx < 0 || ijy - dy < 0 || ijx + dx + 1 >= tex->width || ijy + dy + 1 >= tex->height)
-    return sdfCov(texFetchLerp(tex, ijx, ijy), s/2, dr);  // single sample
-
-  float d11 = texFetchLerp(tex, ijx + dx, ijy + dy);
-  float d10 = texFetchLerp(tex, ijx - dx, ijy + dy);
-  float d01 = texFetchLerp(tex, ijx + dx, ijy - dy);
-  float d00 = texFetchLerp(tex, ijx - dx, ijy - dy);
+  float d11 = sdfFetch(tex, ijx + dx, ijy + dy, q, 0, extend);
+  float d10 = sdfFetch(tex, ijx - dx, ijy + dy, q, 0, extend);
+  float d01 = sdfFetch(tex, ijx + dx, ijy - dy, q, 0, extend);
+  float d00 = sdfFetch(tex, ijx - dx, ijy - dy, q, 0, extend);
   return 0.25f*(sdfCov(d11, s, dr) + sdfCov(d10, s, dr) + sdfCov(d01, s, dr) + sdfCov(d00, s, dr));
 }
 
@@ -826,11 +842,17 @@ static SWNVG_INLINE void swnvg__rasterizeQuadImpl(SWNVGthreadCtx* r, SWNVGcall* 
   float s0 = s00 - 2*ds*(v00->x0 - xmin - 0.25f);  // not sure why we need ds/2 shift to get correct pos
   float t = t00 - 2*dt*(v00->y0 - ymin - 0.25f);
   if(sdf) {
+    SWNVGsdfRect q = {s00, t00, call->tex->width * v11->x1, call->tex->height * v11->y1};
+    // SDF lerp reads 1 texel beyond quad
+    if(q.x1 + 1 >= call->tex->width || q.y1 + 1 >= call->tex->height) return;
     for(y = ymin; y <= ymax; ++y) {
       unsigned char* dst = &gl->bitmap[y*gl->stride + xmin*4];
       float s = s0;
+      int rowin = t - dt/2 >= q.y0 && t + dt/2 <= q.y1;
       for(x = xmin; x <= xmax; ++x) {
-        float cover = superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2);
+        float cover = rowin && s - ds/2 >= q.x0 && s + ds/2 <= q.x1 ?
+            superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 0) :
+            superSDF(call->tex, invsdfscale, sdfoffset, s, t, ds/2, dt/2, &q, 1);
         int icover = (int)(255.0f*cover + 0.5f);
         if(icover > 0)
           swnvg__blend8888Inl(dst, icover, cr, cg, cb, ca, linear);
