@@ -1391,248 +1391,120 @@ int fonsResetAtlas(FONScontext* stash, int width, int height, int atlasFontPx)
   return 1;
 }
 
-// moved here from nanovg.c
-int fonsBreakLines(FONSstate* state, const char* string, const char* end, float breakRowWidth, FONStextRow* rows, int maxRows)
+static int fons__isSpace(unsigned int c) { return c == 9 || c == 11 || c == 12 || c == 32; }
+
+static int fons__isCJK(unsigned int c)
 {
-  enum CodepointType { FONS_SPACE, FONS_NEWLINE, FONS_CHAR, FONS_CJK_CHAR, FONS_DASH };
+  return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3000 && c <= 0x30FF) || (c >= 0xFF00 && c <= 0xFFEF)
+      || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F) || (c >= 0xAC00 && c <= 0xD7AF);
+}
+
+// set row with logical width and bounds of glyphs (excluding whitespace) relative to start; empty row gets line
+//  bounds so that it takes up vertical space
+static void fons__setRow(FONSstate* state, FONStextRow* row, const char* start, const char* end, const char* next)
+{
   FONStextIter iter;
   FONSquad q;
-  int nrows = 0;
-  float rowStartX = 0;  // absolute
-  float rowWidth = 0;
-  float rowMinX = 0;  // relative to rowStartX
-  float rowMaxX = 0;  // relative to rowStartX
-  const char* rowStart = NULL;
-  const char* rowEnd = NULL;
-  const char* wordStart = NULL;
-  float wordStartX = 0;  // absolute
-  float wordMinX = 0;  // absolute
-  float wordMinY = 1e6, wordMaxY = -1e6, rowMinY = 1e6, rowMaxY = -1e6;
-  const char* breakEnd = NULL;
-  float breakWidth = 0;
-  float breakMaxX = 0;
-  int type = FONS_SPACE, ptype = FONS_SPACE;
-  unsigned int pcodepoint = 0;
-  int rowChars = 0;
-  int wordStartChars = 0;
-  int maxChars = 0x7fffffff;
+  row->start = start;
+  row->end = end;
+  row->next = next;
+  row->width = 0;
+  row->minx = row->miny = 1e6f;
+  row->maxx = row->maxy = -1e6f;
+  fonsTextIterInit(state, &iter, 0, 0, start, end, FONS_GLYPH_BITMAP_OPTIONAL);
+  while (fonsTextIterNext(state, &iter, &q)) {
+    row->width = iter.nextx;
+    if (fons__isSpace(iter.codepoint)) continue;
+    row->minx = fons__minf(row->minx, q.x0);
+    row->miny = fons__minf(row->miny, q.y0);
+    row->maxx = fons__maxf(row->maxx, q.x1);
+    row->maxy = fons__maxf(row->maxy, q.y1);
+  }
+  if (row->minx > row->maxx) {
+    row->minx = row->maxx = row->miny = row->maxy = 0;
+    fonsLineBounds(state, 0, &row->miny, &row->maxy);
+  }
+}
 
-  if (maxRows == 0) return 0;
-  if (state->font == FONS_INVALID) return 0;
+// moved here from nanovg.c
+// breakRowWidth < 0 for max chars per row instead of max width; break opportunities are after whitespace, after
+//  a dash ('-', '/', en dash), and before CJK chars
+int fonsBreakLines(FONSstate* state, const char* string, const char* end, float breakRowWidth, FONStextRow* rows, int maxRows)
+{
+  FONStextIter iter;
+  FONSquad q;
+  int nrows = 0, align = state->align, maxChars = 0x7fffffff;
+  unsigned int pcodepoint = 0;
+  int pspace = 1, pdash = 0;  // previous char was whitespace (or start of row) / dash
+  const char* rowStart = NULL;  // NULL while skipping whitespace at start of row
+  const char* rowEnd = NULL;  // end of last non-whitespace char
+  float rowStartX = 0;
+  int rowChars = 0;
+  // last break opportunity in row: end of text before it, start of text after it (+ x and chars in row before it)
+  const char* breakEnd = NULL;
+  const char* breakNext = NULL;
+  float breakNextX = 0;
+  int breakChars = 0;
+
+  if (maxRows <= 0 || state->font == FONS_INVALID) return 0;
   if (end == NULL)
     end = string + strlen(string);
-  if (string == end) return 0;
   if (breakRowWidth < 0) {
     maxChars = -breakRowWidth;
     breakRowWidth = 1e6f;
   }
 
+  state->align |= FONS_ALIGN_LEFT;  // only relative positions are used, so skip measuring for alignment
   fonsTextIterInit(state, &iter, 0, 0, string, end, FONS_GLYPH_BITMAP_OPTIONAL);
-  while (fonsTextIterNext(state, &iter, &q)) {
-    switch (iter.codepoint) {
-      case 9:			// \t
-      case 11:		// \v
-      case 12:		// \f
-      case 32:		// space
-        type = FONS_SPACE;
-        break;
-      // NBSP (0x00a0) is not a break opportunity, so it is handled as FONS_CHAR (default case)
-      case 10:		// \n
-        type = pcodepoint == 13 ? FONS_SPACE : FONS_NEWLINE;  // \r\n is a single newline
-        break;
-      case 13:		// \r
-        type = FONS_NEWLINE;
-        break;
-      case 0x0085:	// NEL
-        type = FONS_NEWLINE;
-        break;
-      // breakable and printable chars
-      case 45:  // '-'
-        // don't break after <space>- (if '-' extends beyond line end, we would break at <space>; otherwise,
-        //  we can break on space after '-'; if no space, then likely a negative number, so don't split!
-        if(pcodepoint == 32) { type = FONS_CHAR; break; }
-      case 47:  // '/'
-      case 0x2013:  // endash
-        type = FONS_DASH;
-        break;
-      default:
-        if ((iter.codepoint >= 0x4E00 && iter.codepoint <= 0x9FFF) ||
-          (iter.codepoint >= 0x3000 && iter.codepoint <= 0x30FF) ||
-          (iter.codepoint >= 0xFF00 && iter.codepoint <= 0xFFEF) ||
-          (iter.codepoint >= 0x1100 && iter.codepoint <= 0x11FF) ||
-          (iter.codepoint >= 0x3130 && iter.codepoint <= 0x318F) ||
-          (iter.codepoint >= 0xAC00 && iter.codepoint <= 0xD7AF))
-          type = FONS_CJK_CHAR;
-        else
-          type = FONS_CHAR;
-        break;
-    }
-
-    if (type == FONS_NEWLINE) {
-      if (rowStart == NULL) {
-        // empty row (blank or whitespace-only line): use line bounds so it takes up vertical space
-        rowMinY = rowMaxY = 0;
-        fonsLineBounds(state, 0, &rowMinY, &rowMaxY);
-      } else {
-        rowMinY = fons__minf(rowMinY, wordMinY);
-        rowMaxY = fons__maxf(rowMaxY, wordMaxY);
-      }
-      // Always handle new lines.
-      rows[nrows].start = rowStart != NULL ? rowStart : iter.str;
-      rows[nrows].end = rowEnd != NULL ? rowEnd : iter.str;
-      rows[nrows].width = rowWidth;
-      rows[nrows].minx = rowMinX;
-      rows[nrows].maxx = rowMaxX;
-      rows[nrows].next = iter.next;
-      rows[nrows].miny = rowMinY;  // stash->params.flags & FONS_ZERO_TOPLEFT ? rowMinY : rowMaxY
-      rows[nrows].maxy = rowMaxY;
-      nrows++;
-      if (nrows >= maxRows)
-        return nrows;
-      // Set null break point
-      breakEnd = rowStart;
-      breakWidth = 0.0;
-      breakMaxX = 0.0;
-      rowChars = 0;
-      // Indicate to skip the white space at the beginning of the row.
+  while (nrows < maxRows && fonsTextIterNext(state, &iter, &q)) {
+    unsigned int c = iter.codepoint;
+    int newline = c == 13 || c == 0x85 || (c == 10 && pcodepoint != 13);  // \r\n is a single newline
+    int space = !newline && (fons__isSpace(c) || c == 10);
+    // '-' after whitespace is likely a minus sign, so no break after it
+    int dash = (c == '-' && !pspace) || c == '/' || c == 0x2013;
+    if (newline) {
+      fons__setRow(state, &rows[nrows++], rowStart ? rowStart : iter.str, rowStart ? rowEnd : iter.str, iter.next);
       rowStart = NULL;
-      rowEnd = NULL;
-      rowWidth = 0;
-      rowMinX = rowMaxX = 0;
-      // new row, new word
-      wordMinY = rowMinY = 1e6;
-      wordMaxY = rowMaxY = -1e6;
+    } else if (space) {
+      if (rowStart) ++rowChars;
+    } else if (!rowStart) {
+      rowStart = iter.str;
+      rowStartX = iter.x;
+      rowChars = 1;
+      breakEnd = NULL;
+      rowEnd = iter.next;
     } else {
-      if (rowStart == NULL) {
-        // Skip white space until the beginning of the line
-        if (type == FONS_CHAR || type == FONS_CJK_CHAR || type == FONS_DASH) {
-          // The current char is the row so far
-          rowStartX = iter.x;
-          rowStart = iter.str;
-          rowEnd = iter.next;
-          rowWidth = iter.nextx - rowStartX; // q.x1 - rowStartX;
-          rowMinX = q.x0 - rowStartX;
-          rowMaxX = q.x1 - rowStartX;
-          wordStart = iter.str;
-          wordStartX = iter.x;
-          wordMinX = q.x0; // - rowStartX;
-          // Set null break point
-          breakEnd = rowStart;
-          breakWidth = 0.0;
-          breakMaxX = 0.0;
-          rowChars = 1;
-          wordStartChars = 1;
-          // add char vert bounds
-          wordMinY = q.y0;
-          wordMaxY = q.y1;
-        }
-      } else {
-        float nextWidth = iter.nextx - rowStartX;
-        ++rowChars;
-
-        // track last end of a word
-        if (((ptype == FONS_CHAR || ptype == FONS_CJK_CHAR) && type == FONS_SPACE)
-            || (type == FONS_CJK_CHAR && ptype != FONS_SPACE) || ptype == FONS_DASH) {
-          breakEnd = iter.str;
-          breakWidth = rowWidth;
-          breakMaxX = rowMaxX;
-          // word will be on current line
-          rowMinY = fons__minf(rowMinY, wordMinY);
-          rowMaxY = fons__maxf(rowMaxY, wordMaxY);
-          wordMinY = 1e6;
-          wordMaxY = -1e6;
-        }
-
-        // track last beginning of a word: first non-space char after a break opportunity (incl. a dash
-        //  after a space or another dash, so the next row never starts before the end of this one)
-        if (type != FONS_SPACE && (ptype == FONS_SPACE || breakEnd == iter.str)) {
-          wordStart = iter.str;
-          wordStartX = iter.x;
-          wordMinX = q.x0;
-          wordStartChars = rowChars;
-        }
-
-        // Break to new line when a character is beyond break width.
-        if (type == FONS_CHAR || type == FONS_CJK_CHAR || type == FONS_DASH) {
-          if (nextWidth > breakRowWidth || rowChars > maxChars) {
-            if (breakEnd == rowStart) {
-              // The current word is longer than the row length, just break it from here.
-              rows[nrows].start = rowStart;
-              rows[nrows].end = iter.str;
-              rows[nrows].width = rowWidth;
-              rows[nrows].minx = rowMinX;
-              rows[nrows].maxx = rowMaxX;
-              rows[nrows].next = iter.str;
-              rows[nrows].miny = wordMinY;
-              rows[nrows].maxy = wordMaxY;
-              if (++nrows >= maxRows)
-                return nrows;
-              rowStartX = iter.x;
-              rowStart = iter.str;
-              rowMinX = q.x0 - rowStartX;
-              wordStart = iter.str;
-              wordStartX = iter.x;
-              wordMinX = q.x0;
-              // current char is the first of the new row
-              rowChars = 1;
-              wordStartChars = 1;
-              // reset Y
-              rowMinY = wordMinY = q.y0;
-              rowMaxY = wordMaxY = q.y1;
-            } else {
-              // Break the line from the end of the last word, and start new line from the beginning of the new.
-              rows[nrows].start = rowStart;
-              rows[nrows].end = breakEnd;
-              rows[nrows].width = breakWidth;
-              rows[nrows].minx = rowMinX;
-              rows[nrows].maxx = breakMaxX;
-              rows[nrows].next = wordStart;
-              rows[nrows].miny = rowMinY;
-              rows[nrows].maxy = rowMaxY;
-              if (++nrows >= maxRows)
-                return nrows;
-              rowStartX = wordStartX;
-              rowStart = wordStart;
-              rowMinX = wordMinX - rowStartX;
-              // new row has chars from word start (counted in wordStartChars) through current char
-              rowChars -= wordStartChars - 1;
-              wordStartChars = 1;
-              // current word will be on next row, so don't touch wordMin/MaxY
-              rowMinY = wordMinY;
-              rowMaxY = wordMaxY;
-              // No change to the word start
-            }
-            // Set null break point
-            breakEnd = rowStart;
-            breakWidth = 0.0;
-            breakMaxX = 0.0;
-          }
-          // track last non-white space character
-          rowEnd = iter.next;
-          rowWidth = iter.nextx - rowStartX;
-          rowMaxX = q.x1 - rowStartX;
-          // add char vert bounds
-          wordMinY = fons__minf(wordMinY, q.y0);
-          wordMaxY = fons__maxf(wordMaxY, q.y1);
-        }
+      ++rowChars;
+      if (pspace || pdash || fons__isCJK(c)) {
+        breakEnd = rowEnd;
+        breakNext = iter.str;
+        breakNextX = iter.x;
+        breakChars = rowChars - 1;
       }
+      if (iter.nextx - rowStartX > breakRowWidth || rowChars > maxChars) {
+        if (breakEnd) {
+          fons__setRow(state, &rows[nrows++], rowStart, breakEnd, breakNext);
+          rowStart = breakNext;
+          rowStartX = breakNextX;
+          rowChars -= breakChars;
+        } else {
+          // no break opportunity in row, so break before this char
+          fons__setRow(state, &rows[nrows++], rowStart, iter.str, iter.str);
+          rowStart = iter.str;
+          rowStartX = iter.x;
+          rowChars = 1;
+        }
+        breakEnd = NULL;
+      }
+      rowEnd = iter.next;
     }
-    pcodepoint = iter.codepoint;
-    ptype = type;
+    pspace = newline || space;
+    pdash = dash;
+    pcodepoint = c;
   }
-
-  // Break the line from the end of the last word, and start new line from the beginning of the new.
-  if (rowStart != NULL) {
-    rows[nrows].start = rowStart;
-    rows[nrows].end = rowEnd;
-    rows[nrows].width = rowWidth;
-    rows[nrows].minx = rowMinX;
-    rows[nrows].maxx = rowMaxX;
-    rows[nrows].next = end;
-    rows[nrows].miny = fons__minf(rowMinY, wordMinY);
-    rows[nrows].maxy = fons__maxf(rowMaxY, wordMaxY);
-    nrows++;
-  }
+  if (rowStart && nrows < maxRows)
+    fons__setRow(state, &rows[nrows++], rowStart, rowEnd, end);
+  state->align = align;
   return nrows;
 }
 
