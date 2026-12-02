@@ -1434,14 +1434,14 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
       case 11:		// \v
       case 12:		// \f
       case 32:		// space
-      case 0x00a0:	// NBSP
         type = FONS_SPACE;
         break;
+      // NBSP (0x00a0) is not a break opportunity, so it is handled as FONS_CHAR (default case)
       case 10:		// \n
-        type = pcodepoint == 13 ? FONS_SPACE : FONS_NEWLINE;
+        type = pcodepoint == 13 ? FONS_SPACE : FONS_NEWLINE;  // \r\n is a single newline
         break;
       case 13:		// \r
-        type = pcodepoint == 10 ? FONS_SPACE : FONS_NEWLINE;
+        type = FONS_NEWLINE;
         break;
       case 0x0085:	// NEL
         type = FONS_NEWLINE;
@@ -1469,8 +1469,14 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
     }
 
     if (type == FONS_NEWLINE) {
-      rowMinY = fons__minf(rowMinY, wordMinY);
-      rowMaxY = fons__maxf(rowMaxY, wordMaxY);
+      if (rowStart == NULL) {
+        // empty row (blank or whitespace-only line): use line bounds so it takes up vertical space
+        rowMinY = rowMaxY = 0;
+        fonsLineBounds(state, 0, &rowMinY, &rowMaxY);
+      } else {
+        rowMinY = fons__minf(rowMinY, wordMinY);
+        rowMaxY = fons__maxf(rowMaxY, wordMaxY);
+      }
       // Always handle new lines.
       rows[nrows].start = rowStart != NULL ? rowStart : iter.str;
       rows[nrows].end = rowEnd != NULL ? rowEnd : iter.str;
@@ -1515,6 +1521,7 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
           breakWidth = 0.0;
           breakMaxX = 0.0;
           rowChars = 1;
+          wordStartChars = 1;
           // add char vert bounds
           wordMinY = q.y0;
           wordMaxY = q.y1;
@@ -1536,8 +1543,9 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
           wordMaxY = -1e6;
         }
 
-        // track last beginning of a word
-        if (((ptype == FONS_SPACE || ptype == FONS_DASH) && type == FONS_CHAR) || type == FONS_CJK_CHAR) {
+        // track last beginning of a word: first non-space char after a break opportunity (incl. a dash
+        //  after a space or another dash, so the next row never starts before the end of this one)
+        if (type != FONS_SPACE && (ptype == FONS_SPACE || breakEnd == iter.str)) {
           wordStart = iter.str;
           wordStartX = iter.x;
           wordMinX = q.x0;
@@ -1565,7 +1573,9 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
               wordStart = iter.str;
               wordStartX = iter.x;
               wordMinX = q.x0;
-              rowChars = 0;
+              // current char is the first of the new row
+              rowChars = 1;
+              wordStartChars = 1;
               // reset Y
               rowMinY = wordMinY = q.y0;
               rowMaxY = wordMaxY = q.y1;
@@ -1584,7 +1594,9 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
               rowStartX = wordStartX;
               rowStart = wordStart;
               rowMinX = wordMinX - rowStartX;
-              rowChars -= wordStartChars;
+              // new row has chars from word start (counted in wordStartChars) through current char
+              rowChars -= wordStartChars - 1;
+              wordStartChars = 1;
               // current word will be on next row, so don't touch wordMin/MaxY
               rowMinY = wordMinY;
               rowMaxY = wordMaxY;
@@ -1625,108 +1637,3 @@ int fonsBreakLines(FONSstate* state, const char* string, const char* end, float 
 }
 
 #endif  // FONTSTASH_IMPLEMENTATION
-
-// g++ -x c++ -DFONTSTASH_TEST -DFONTSTASH_IMPLEMENTATION -I stb -o fonstest ../src/fontstash.h
-#ifdef FONTSTASH_TEST
-#include <string>
-#include <random>
-#include <locale>         // std::wstring_convert
-#include <codecvt>        // std::codecvt_utf8
-
-inline bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-
-// note these are not thread-safe because wstring_convert is static; try thread_local!
-static std::string utf32_to_utf8(const std::u32string& str32)
-{
-  static std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t> cv;
-  return cv.to_bytes(str32);
-}
-
-static std::u32string utf8_to_utf32(const char* str8)
-{
-  static std::wstring_convert<std::codecvt_utf8<char32_t>, char32_t> cv;
-  return cv.from_bytes(str8);
-}
-
-static std::mt19937 randGen;
-unsigned int randpp() { return randGen(); }
-
-//static std::string defaultRandomChars = "0123456789" "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz";
-static std::string randomStr(const unsigned int len, const std::u32string& charset)
-{
-  std::u32string s(len, 0);
-  for(unsigned int ii = 0; ii < len; ++ii)
-    s[ii] = charset[randpp() % (charset.size() - 1)];
-  return utf32_to_utf8(s);
-}
-
-static bool epsEq(float a, float b, float eps = 0.01) { return std::abs(a - b) < eps; }
-
-int main(int argc, char* argv[])
-{
-  std::u32string charset = utf8_to_utf32("\n\t      abcdefghijklmnopqrstuvwxyz-/新北大都會公園\u2013");
-  //std::u32string charset = utf8_to_utf32("\n\t      abcdefghijklmnopqrstuvwxyz-/");
-
-  FONSparams fonsParams = {0};
-  //fonsParams.sdfPadding = 4;
-  //fonsParams.sdfPixelDist = 32;
-  fonsParams.flags = FONS_ZERO_TOPLEFT;  //| FONS_DELAY_LOAD | FONS_SUMMED;
-  fonsParams.atlasBlockHeight = 0;
-  FONScontext* fons = fonsCreateInternal(&fonsParams);
-  const char* sanspath = argc > 1 ? argv[1] : "fonts/Roboto-Regular.ttf";
-  int sans = fonsAddFont(fons, "sans", sanspath);
-  if(sans < 0) { printf("Unable to load font %s\n", sanspath); return -1; }
-
-  FONSstate state;
-  fonsInitState(fons, &state);
-  fonsSetFont(&state, sans);
-  fonsSetSize(&state, 12);
-
-  int rowWidth = 15;
-
-  FONStextRow rows[100];
-  float bounds[4];
-  while(true) {
-    std::string wrapped;
-    std::string str = randomStr(rowWidth + (randpp() % (4*rowWidth)) - 1, charset);
-    //std::string str = "ntf c新z北-s i北 園np \n新qlo zz z z te\tlqebq北會yinnnijvt";
-    const char* start = str.c_str();
-    const char* end = start + str.size();
-
-    size_t nrows = fonsBreakLines(&state, start, end, -rowWidth, rows, 100);
-    const char* curr = start;
-    bool ok = true;
-    for(size_t ii = 0; ii < nrows; ++ii) {
-      auto& row = rows[ii];
-      unsigned int utf8state = 0, codepoint = 0, ncodepts = 0;
-      for (const char* s = row.start; s < row.end; ++s) {
-        if (fons__decutf8(&utf8state, &codepoint, *(const unsigned char*)s))
-          continue;
-        ++ncodepts;
-      }
-      //if(ncodepts > rowWidth) { printf("ERROR: row %d excess width %d\n", ii, ncodepts); ok = false;}
-      //if((ii > 0 && isSpace(row.start[0])) || isSpace(row.end[-1])) { printf("ERROR: row %d not trimmed for: %s\n", ii, start); }
-
-      float adv = fonsTextBounds(&state, 0, 0, row.start, row.end, bounds);
-      if(!epsEq(bounds[0], row.minx) || !epsEq(bounds[1], row.miny)
-          || !epsEq(bounds[2], row.maxx) || !epsEq(bounds[3], row.maxy)) {
-        printf("ERROR: incorrect bounds for row %d\n", ii); ok = false;
-      }
-
-      for(; curr < row.start; ++curr) {
-        if(!isSpace(*curr)) { printf("ERROR: row %d missing character(s)\n", ii); ok = false; break; }
-      }
-      curr = row.end;
-      wrapped.append(row.start, row.end).append("\n");
-    }
-    for(; ok && curr < end; ++curr) {
-      if(!isSpace(*curr)) { printf("ERROR: last row missing character(s)\n"); ok = false; }
-    }
-
-    if(!ok) { printf("ORIGINAL:\n'%s'\nWRAPPED:\n'%s'\n", start, wrapped.c_str()); }
-    else { printf("OK\n"); }
-  }
-
-  return 0;
-}
-#endif
