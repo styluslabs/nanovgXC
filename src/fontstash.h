@@ -460,6 +460,9 @@ struct FONSglyph
 };
 typedef struct FONSglyph FONSglyph;
 
+// direct-mapped cache of kerning between glyph pairs, since font kerning table (e.g. GPOS) lookup is slow
+#define FONS_KERN_CACHE_SIZE 256
+
 struct FONSfont
 {
   FONSttFontImpl font;
@@ -477,6 +480,8 @@ struct FONSfont
   int fallbacks[FONS_MAX_FALLBACKS];
   int nfallbacks;
   int notDef;  // index in glyphs of notdef glyph
+  unsigned int kernKeys[FONS_KERN_CACHE_SIZE];  // (glyph1 << 16 | glyph2) + 1; 0 for empty slot
+  short kernAdv[FONS_KERN_CACHE_SIZE];  // in font units
 };
 typedef struct FONSfont FONSfont;
 
@@ -1039,7 +1044,16 @@ static float fons__getKern(FONSfont* font, int prevGlyphIndex, FONSglyph* glyph,
 {
   if (prevGlyphIndex == -1)
     return 0;
-  float adv = font ? fons__tt_getGlyphKernAdvance(&font->font, prevGlyphIndex, glyph->index) * scale : 0;
+  float adv = 0;
+  if (font) {
+    unsigned int key = ((unsigned int)prevGlyphIndex << 16 | (unsigned int)glyph->index) + 1;
+    unsigned int slot = (prevGlyphIndex * 31 + glyph->index) & (FONS_KERN_CACHE_SIZE - 1);
+    if (font->kernKeys[slot] != key) {
+      font->kernKeys[slot] = key;
+      font->kernAdv[slot] = fons__tt_getGlyphKernAdvance(&font->font, prevGlyphIndex, glyph->index);
+    }
+    adv = font->kernAdv[slot] * scale;
+  }
   return FONS_ROUNDADV(adv + spacing);
 }
 
