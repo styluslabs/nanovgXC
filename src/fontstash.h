@@ -426,7 +426,11 @@ void fons__tt_renderGlyphBitmapSDF(FONSttFontImpl *font, FONStexelU8 *output,
 
 int fons__tt_getGlyphKernAdvance(FONSttFontImpl *font, int glyph1, int glyph2)
 {
-  return stbtt_GetGlyphKernAdvance(&font->font, glyph1, glyph2);
+  int adv = stbtt_GetGlyphKernAdvance(&font->font, glyph1, glyph2);
+  // stbtt ignores the kern table if font has GPOS, even if GPOS has no pair kerning (e.g. Open Sans 1.x)
+  if (adv == 0 && font->font.gpos && font->font.kern)
+    adv = stbtt__GetGlyphKernInfoAdvance(&font->font, glyph1, glyph2);
+  return adv;
 }
 
 #endif
