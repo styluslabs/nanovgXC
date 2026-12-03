@@ -464,8 +464,9 @@ struct FONSglyph
 };
 typedef struct FONSglyph FONSglyph;
 
-// direct-mapped cache of kerning between glyph pairs, since font kerning table (e.g. GPOS) lookup is slow
-#define FONS_KERN_CACHE_SIZE 256
+// direct-mapped cache of kerning between glyph pairs, since font kerning table (e.g. GPOS) lookup is slow; with
+//  1024 entries (6 KB per font), kerning adds ~13 ns/char on English text (~30 w/ 256 entries, ~5 w/ 4096)
+#define FONS_KERN_CACHE_SIZE 1024
 
 struct FONSfont
 {
