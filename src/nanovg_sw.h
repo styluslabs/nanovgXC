@@ -1219,7 +1219,10 @@ static float coversCenter(float v0x, float v0y, float v1x, float v1y)
   // no AA - just determine if center of pixel (0,0) is inside trapezoid
   if(v1x <= 0.0f || v0x > 0.0f || v0x == v1x)
     return 0.0f;
-  return v0y*(v1x - v0x) - v0x*(v1y - v0y) < 0.0f ? 1.0f : 0.0f;  // < 0 to fill in +y direction, > 0 for -y
+  // < 0 to fill in +y direction, > 0 for -y; center exactly on edge counts as inside (<= 0), so that pixel spans
+  //  are half-open [x0, x1) as for rows (and as for non-XC rasterizer) - w/ < 0, edges at pixel centers (e.g. 1px
+  //  line at integer x) were shifted +1 px
+  return v0y*(v1x - v0x) - v0x*(v1y - v0y) <= 0.0f ? 1.0f : 0.0f;
 }
 
 // this fills in the +y direction, but we call with x and y swapped (see below) to fill in +x direction
