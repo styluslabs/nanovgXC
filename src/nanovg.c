@@ -904,7 +904,7 @@ int nvgMultiGradient(NVGcontext* ctx, int imageFlags, float* stops, NVGcolor* co
 {
   NVGcolor color;
   int pidx, sidx, w = 256, handle = 0;
-  float fstep, f = 0;
+  float fstep, df, f = 0;
   unsigned int* img;
   if (nstops < 2) return 0;
   //float mindelta = stops[0] > 0 ? stops[0] : 1;
@@ -917,7 +917,9 @@ int nvgMultiGradient(NVGcontext* ctx, int imageFlags, float* stops, NVGcolor* co
   fstep = 1.0f/(w - 1);
   for (pidx = 0, sidx = 0; pidx < w; ++pidx) {
     while (f > stops[sidx+1] && sidx < nstops - 2) { ++sidx; }
-    color = nvgLerpRGBA(colors[sidx], colors[sidx+1], (f - stops[sidx])/(stops[sidx+1] - stops[sidx]));
+    // stops w/ same offset (hard color step): use color of second stop
+    df = stops[sidx+1] - stops[sidx];
+    color = nvgLerpRGBA(colors[sidx], colors[sidx+1], df > 0 ? (f - stops[sidx])/df : 1.0f);
     img[pidx] = color.c;
     f += fstep;
   }
