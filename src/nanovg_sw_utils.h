@@ -230,7 +230,9 @@ void nvgswuBlitTex(NVGSWUblitter* ctx, GLuint tex, int flipped)
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), 0);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), (const GLvoid*)(2*sizeof(GLfloat)));
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); //glDrawArrays(GL_TRIANGLES, 0, 6);
-  checkGLError("nvgswuBlit");
+#ifndef NDEBUG
+  checkGLError("nvgswuBlit");  // glGetError() forces a sync w/ threaded GL drivers
+#endif
   // clear OpenGL state
   glDisableVertexAttribArray(0);
   glDisableVertexAttribArray(1);
